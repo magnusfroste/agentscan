@@ -25,6 +25,7 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -36,13 +37,14 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.8.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.9.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
 PAGE_LANG = os.environ.get("PAGE_LANG", "").lower()
 SESSION_DAYS = 30
 LINK_SECONDS = 600
+ARCHIVE_SECONDS = 3600  # a link an agent hands to a person: time to open it
 MCP_BODY_MAX = 2 * 1024 * 1024
 PERSON = "person"  # who an upload from the page is by
 
@@ -182,8 +184,34 @@ def session_box(handler):
     return None
 
 
-def file_link(kind, ref):
-    return f"{PUBLIC_URL}/f/{sign('f', BOX.get().slug, kind, ref, seconds=LINK_SECONDS)}"
+def file_link(kind, ref, seconds=LINK_SECONDS):
+    return f"{PUBLIC_URL}/f/{sign('f', BOX.get().slug, kind, ref, seconds=seconds)}"
+
+
+def period(year=None, first=None, last=None):
+    """The first and last day of what was asked for; None is an open end."""
+    if year not in (None, ""):
+        if not re.fullmatch(r"(19|20)\d\d", str(year)):
+            raise ValueError("year is four digits, like 2026.")
+        return f"{year}-01-01", f"{year}-12-31"
+    for day in (first, last):
+        try:
+            if day and (len(day) != 10 or not datetime.strptime(day, "%Y-%m-%d")):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError("Dates are written YYYY-MM-DD.") from None
+    if first and last and first > last:
+        raise ValueError("date_from is after date_to.")
+    return first or None, last or None
+
+
+LEDGER = ("This service is the ledger for the box's receipts and invoices. Every document has an id that is never reused "
+          "and the SHA-256 of its original; the file as it came, the reading, the comment, your marks and the history "
+          "are kept here. Use it as the service it is: refer to a document by its id (the id on the voucher or in your "
+          "notes, and the voucher or bank line back here with mark_document). Do not keep an archive of your own: no "
+          "copies of originals or pictures, no inbox folder, no manifest of files. Fetch a file only to hand it on at "
+          "once, for example to attach it to a voucher in the bookkeeping system, and do not keep it afterwards. "
+          "For long-term keeping there is export_archive: a year as one zip, made here, for the person to download.")
 
 
 # --- what a document looks like to an agent -------------------------------------------------------
@@ -223,7 +251,8 @@ def in_bin(r):
 
 def t_status(_):
     b = BOX.get()
-    return {"box": b.slug, **b.counts(), "merchants": b.merchants(), "reader": reader.describe(),
+    return {"box": b.slug, "how_to_use": LEDGER, **b.counts(), "years": b.years(), "merchants": b.merchants(),
+            "reader": reader.describe(),
             "upload_page_for_people": upload_link(b.slug) or "off (OPERATOR_TOKEN not set)",
             "upload_for_agents": f"curl -sS -X POST --data-binary @file.pdf -H 'Authorization: Bearer <key>' "
                                  f"'{PUBLIC_URL}/upload?name=file.pdf'"}
@@ -358,6 +387,22 @@ def t_reread(a):
     return {"queued": len(ids)}
 
 
+def t_archive(a):
+    b = BOX.get()
+    first, last = period(a.get("year"), a.get("date_from"), a.get("date_to"))
+    files = b.archive_files(first, last)
+    if not files:
+        raise ValueError(f"Nothing in the box belongs to that period. Years with documents: {', '.join(b.years()) or 'none yet'}.")
+    return {"archive": file_link("z", f"{first or ''}_{last or ''}", ARCHIVE_SECONDS), "valid_minutes": ARCHIVE_SECONDS // 60,
+            "period": {"from": first, "to": last}, "files": len(files), "documents": sum(len(pages) for pages, _ in files),
+            "undated_files": sum(name.startswith("undated/") for _, name in files),
+            "megabytes": round(sum(pages[0]["bytes"] for pages, _ in files) / 1e6, 1),
+            "holds": "originals as uploaded, register.csv (one row per document, with id and SHA-256), the text read from "
+                     "each page, history.csv, and SHA256SUMS over all of it",
+            "for": "Give the link to the person who keeps the accounts: it is their copy to store where the accounts are "
+                   "kept. You do not need to download it, and the same archive is on the upload page."}
+
+
 def t_export(_):
     b = BOX.get()
     return {"csv": file_link("c", "index"), "valid_minutes": LINK_SECONDS // 60, "rows": b.counts()["documents"],
@@ -419,7 +464,9 @@ TOOLS = [
              "label": {**S, "description": "Only this mark; empty string for unmarked only"}, **PAGING})),
     ("read_document", t_read, True,
      "Everything about one document: the fields, the page's text, who read it, your marks, its history, the file's "
-     "SHA-256, and links (10 minutes) to the original file and the page's picture.", schema(ID, ["id"])),
+     "SHA-256, and links (10 minutes) to the original file and the page's picture. The links are for handing a file "
+     "on at once (attaching it to a voucher), not for keeping copies: the document stays here, and its id is how "
+     "you refer to it.", schema(ID, ["id"])),
     ("get_image", t_image, True,
      "The page's picture, for when the text is not enough or looks wrong. Use it for the unclear ones, not for all.",
      schema({**ID, "max_px": {"type": "integer", "description": "Longest side, 400-2200 (default 1600)"}}, ["id"])),
@@ -448,6 +495,16 @@ TOOLS = [
     ("reread", t_reread, False,
      "Send a page, or every failed and unreadable page, through the reader again.",
      schema({"id": {"type": "integer"}, "all_failed": B})),
+    ("export_archive", t_archive, True,
+     "A link to an archive of a period as one zip, for the person to download and keep where the accounts are kept: "
+     "every original as it was uploaded, a register (CSV, one row per document with id, fields, comment, marks and "
+     "SHA-256), the text read from each page, the history of every document, and checksums that show later that "
+     "nothing was changed. Give a year, or date_from and date_to (a broken financial year), or nothing for everything. "
+     "A document belongs to the period by the date on it; a file with no date by the day it was uploaded. This is "
+     "how the documents are kept for the long term: you do not make an archive of your own, and you do not need to "
+     "download this one.",
+     schema({"year": {"type": "integer", "description": "A calendar year, like 2026"},
+             "date_from": {**S, "description": "YYYY-MM-DD"}, "date_to": {**S, "description": "YYYY-MM-DD"}})),
     ("export_csv", t_export, True,
      "A link to the whole index as CSV, one row per document, for matching against a bank export with a script "
      "instead of one search per transaction.", schema({})),
@@ -464,6 +521,7 @@ def instructions():
     c = b.counts()
     return (f"AgentScan, box '{b.slug}': {c['documents']} scanned documents (receipts, invoices, bank exports) that "
             "people uploaded. Each was stored exactly as it came; what was read out of it is in the index. "
+            f"{LEDGER} "
             "Work from text first: status, then search_documents or export_csv; open a picture with get_image only "
             "when the reading is unclear. The fields were found by a machine reader: check the page's text or picture "
             "before you rely on an amount that matters. Record what you decide with mark_document, and correct a wrong reading with "
@@ -614,6 +672,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.html(200, page.upload_page(b.slug, self.lang()))
             if path == "/upload/app.webmanifest":  # the home-screen app starts at the person's own link
                 return self.send(200, page.manifest(b.slug, self.lang(), f"/u/{upload_code(b.slug)}"), "application/manifest+json")
+            if path == "/upload/archive":  # the person's own copy of a year, for where the accounts are kept
+                ask = urllib.parse.parse_qs(self.path.partition("?")[2])
+                try:
+                    first, last = period(*((ask.get(k) or [None])[0] for k in ("year", "from", "to")))
+                except ValueError as e:
+                    return self.say(400, error=str(e))
+                return self.archive(b, first, last, by="the person")
             if path == "/upload/list":
                 q = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("q") or [""])[0].strip()[:100]
                 return self.send(200, json.dumps(self.listing(b, q), ensure_ascii=False).encode())
@@ -671,7 +736,8 @@ class Handler(BaseHTTPRequestHandler):
                              "picture": r["type"] != "file" and os.path.exists(b.page_path(r["sha"], r["page"])),
                              **({"bin": in_bin(r)} if r["state"] == "binned" else {})})
         c = b.counts()
-        return {"counts": {k: c[k] for k in ("files", "read", "unreadable", "queued", "stored", "failed", "in_bin")}, "rows": rows}
+        return {"counts": {k: c[k] for k in ("files", "read", "unreadable", "queued", "stored", "failed", "in_bin")}, "rows": rows,
+                "years": b.years()}
 
     def file(self, token):
         parts = verify(token)
@@ -679,6 +745,8 @@ class Handler(BaseHTTPRequestHandler):
         if not b:
             return self.send(404, b'{"error":"The link has run out or is not ours. Ask for a new one."}')
         kind, ref = parts[2], parts[3]
+        if kind == "z":
+            return self.archive(b, *(day or None for day in ref.split("_", 1)), by="a link an agent made")
         if kind == "c":
             return self.send(200, b.export_csv(), "text/csv; charset=utf-8",
                              {"Content-Disposition": f'attachment; filename="agentscan-{b.slug}.csv"'})
@@ -694,6 +762,33 @@ class Handler(BaseHTTPRequestHandler):
             data = f.read()
         safe = re.sub(r'[^\w.\- ]', "_", u["name"])[:120] or "file"
         return self.send(200, data, u["mime"], {"Content-Disposition": f'attachment; filename="{safe}"'})
+
+    def archive(self, b, first, last, by):
+        """Build the period's zip and send it. It is a file on disk while it goes out, not in memory."""
+        if not b.archiving.acquire(timeout=120):
+            return self.send(503, b'{"error":"An archive is being made. Try again in a minute."}', extra={"Retry-After": "60"})
+        try:
+            path, facts = b.archive(first, last)
+        finally:
+            b.archiving.release()
+        try:
+            if not facts["files"]:
+                return self.send(404, b'{"error":"Nothing in the box belongs to that period."}')
+            log(f"{b.slug}: archive {facts['name']}, {facts['files']} file(s), {os.path.getsize(path)} bytes, by {by}"
+                + (f"; {len(facts['problems'])} problem(s)" if facts["problems"] else ""))
+            self.send_response(200)
+            for k, v in {**SECURITY, "Cache-Control": "no-store", "Content-Type": "application/zip",
+                         "Content-Length": str(os.path.getsize(path)),
+                         "Content-Disposition": f'attachment; filename="{facts["name"]}"'}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        finally:
+            os.remove(path)
 
     # --- POST ---------------------------------------------------------------------------------
     def do_DELETE(self):

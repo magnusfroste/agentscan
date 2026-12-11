@@ -298,3 +298,28 @@ def test_a_person_and_an_agent_write_on_the_same_line_of_a_receipt():
     b = store.box("alfa")
     assert b.one("SELECT comment FROM docs WHERE id=?", (doc,))["comment"] is None
     assert all(h["data"] is None for h in b.q("SELECT data FROM history WHERE doc_id=?", (doc,)))
+
+
+def test_a_person_downloads_the_archive_from_the_page_and_undated_files_come_along():
+    import io
+    import zipfile
+    from datetime import datetime, timezone
+    cookie = session()
+    FAKE.answer = {"text": "EXEMPEL\nsuddig lapp", "date": None, "total": None, "merchant": None, "legible": True}
+    out = json.loads(person_upload("Lapp utan datum.jpg", jpeg("no date on this one"), cookie=cookie)[2])
+    settle()
+    doc, year = out["documents"][0], datetime.now(timezone.utc).strftime("%Y")
+    assert isinstance(listing(cookie)["years"], list) and b"arch-year" in http("GET", "/upload", key=None, headers=cookie)[2]
+    assert http("GET", f"/upload/archive?year={year}", key=None)[0] == 401
+    assert http("GET", "/upload/archive?year=i%20fjol", key=None, headers=cookie)[0] == 400
+    assert http("GET", "/upload/archive?year=1991", key=None, headers=cookie)[0] == 404
+    status, headers, body = http("GET", f"/upload/archive?year={year}", key=None, headers=cookie)
+    assert status == 200 and headers["Content-Type"] == "application/zip"
+    assert headers["Content-Disposition"] == f'attachment; filename="agentscan-alfa-{year}.zip"'
+    names = zipfile.ZipFile(io.BytesIO(body)).namelist()
+    assert f"agentscan-alfa-{year}/undated/{doc:05d}_lapp-utan-datum.jpg" in names  # here by the day it was uploaded
+    status, headers, body = http("GET", "/upload/archive", key=None, headers=cookie)  # everything
+    assert status == 200 and "agentscan-alfa-all.zip" in headers["Content-Disposition"]
+    assert len(zipfile.ZipFile(io.BytesIO(body)).namelist()) > len(names)
+    assert http("GET", "/upload/archive", key=None, headers=session("beta"))[0] in (200, 404)  # another box gets its own, never this one
+    assert os.listdir(store.box("alfa").tmp) == []
