@@ -46,6 +46,7 @@ Keys:
   "total": the amount paid or to pay, as a number with a decimal point, or null
   "currency": three letters such as SEK, EUR, USD, or null
   "vat": the total VAT amount as a number, or null
+  "vat_rates": if the page lists VAT per rate, a list like [{"rate": 25, "net": 80.00, "vat": 20.00, "gross": 100.00}], else null
   "merchant": the seller's name as printed, or null
   "org_number": the seller's organisation or VAT number as printed, or null
   "card_last4": the last four digits of the payment card if printed, else null

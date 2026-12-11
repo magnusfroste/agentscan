@@ -34,7 +34,7 @@ TEXT_MAX = 20000
 HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 TEXT_FILES = {"csv": "text/csv", "txt": "text/plain", "sie": "text/plain", "se": "text/plain"}
 STATES = ("queued", "read", "unreadable", "failed", "stored", "removed")
-FIELDS = ("date", "total", "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "kind",
+FIELDS = ("date", "total", "currency", "vat", "vat_rates", "merchant", "org_number", "card_last4", "payment_method", "kind",
           "invoice_number", "due_date", "payment_ref", "legible", "note")
 PAYMENTS = ("card", "cash", "swish", "invoice", "other")
 KINDS = ("receipt", "invoice", "credit_note", "statement", "other")
@@ -150,6 +150,15 @@ def normalise(raw):
            "due_date": a_date(raw.get("due_date")), "merchant": text("merchant", 120),
            "org_number": text("org_number", 24), "invoice_number": text("invoice_number", 40),
            "payment_ref": text("payment_ref", 40), "note": text("note", 300)}
+    rows = []  # VAT per rate: what the bookkeeping needs when a page has more than one
+    for r in raw.get("vat_rates") if isinstance(raw.get("vat_rates"), list) else []:
+        rate, vat = (number(r.get("rate")), number(r.get("vat"))) if isinstance(r, dict) else (None, None)
+        if rate is not None and vat is not None and 0 <= rate <= 100:
+            rows.append({"rate": int(rate) if rate == int(rate) else rate, "net": number(r.get("net")), "vat": vat,
+                         "gross": number(r.get("gross"))})
+    out["vat_rates"] = rows[:8] or None
+    if out["vat"] is None and rows:
+        out["vat"] = round(sum(r["vat"] for r in rows[:8]), 2)
     cur = (text("currency", 8) or "").upper()
     out["currency"] = cur if re.fullmatch(r"[A-Z]{3}", cur) else None
     card = re.sub(r"\D", "", str(raw.get("card_last4") or ""))
@@ -459,7 +468,7 @@ class Box:
     def export_csv(self):
         head = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
                 "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "invoice_number", "due_date", "payment_ref",
-                "label", "ref", "note", "sha256"]
+                "label", "ref", "note", "sha256", "vat_rates"]
         out = io.StringIO()
         w = csv.writer(out)
         w.writerow(head)
@@ -470,7 +479,8 @@ class Box:
                         r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
                         f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
                         f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
-                        r["note"] or "", r["sha"]])
+                        r["note"] or "", r["sha"],
+                        ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or [])])
         return out.getvalue().encode("utf-8-sig")
 
 

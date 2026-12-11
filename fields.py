@@ -4,6 +4,7 @@ This is what the built-in reader uses after OCR, and what a PDF's text layer goe
 knows Swedish and English wording. It never guesses: a total is only taken from a line that says
 it is the total, and a field it cannot find stays empty for the agent (or a vision model) to fill.
 """
+import itertools
 import re
 from datetime import date, timedelta
 
@@ -26,6 +27,8 @@ VAT = re.compile(r"moms|\bvat\b|\bmva\b", re.I)
 INCL = re.compile(r"inkl|incl", re.I)
 VAT_ID = re.compile(r"momsreg|vat\s*(?:no|nr|number|reg|id)|\bse\s?\d{10}01\b|org", re.I)
 PERCENT = re.compile(r"\d+(?:[.,]\d+)?\s?%")
+RATE = re.compile(r"(?<![\d.,])(\d{1,2})(?:[.,](\d{1,2}))?\s?%")
+ROUNDED = re.compile(r"avrundning|öresutj|rounding", re.I)
 GLUED = re.compile(r"(\d[.,]\d{2})\(?(\d{1,2}\s?%)")  # "409.90 (25%)" read as "409.9025%"
 DUE = re.compile(r"f[oö]rfall|due\s*date|\bdue\b|betalas\s*senast|oss\s*tillhanda|senast\s*betal", re.I)
 DATED = re.compile(r"datum|\bdate\b", re.I)
@@ -133,6 +136,76 @@ def vat_by_sum(lines, total):
     return None
 
 
+def vat_rows(lines, total):
+    """VAT per rate, from the rows of a VAT table: [{"rate", "net", "vat", "gross"}], or None.
+
+    A row is a line with one rate and its amounts. The rate says which amount is which: two of
+    them must fit it (VAT = net x rate, or gross = net + VAT at that rate), and the third is then
+    worked out, so one amount the reader got wrong does not spoil the row. The rows are believed
+    only when their gross amounts add up to the page's total. A line that only gives a rate and
+    its VAT ("Moms 25% 20,00") counts too; its net and gross are then not said."""
+    if total is None:
+        return None
+    by_rate = {}
+    for raw in lines:
+        line = GLUED.sub(r"\1 \2", raw)
+        rates = RATE.findall(line)
+        if len(rates) != 1:
+            continue
+        rate = float(f"{rates[0][0]}.{rates[0][1] or 0}")
+        if rate > 30:
+            continue  # a discount, not a VAT rate
+        k = rate / 100
+        found = sorted({a for a in amounts(PERCENT.sub(" ", line)) if a > 0})
+        rows = set()
+        if rate == 0:
+            if 1 <= len(found) <= 3:
+                rows.add((found[-1], 0.0, found[-1], 0.0))
+        elif len(found) == 1 and VAT.search(line) and not re.search(r"exkl|excl|netto", line, re.I):
+            rows.add((None, found[0], found[0] / k + found[0], 0.006 / k + 0.006))  # net and gross only as near as the öre allows
+        elif 2 <= len(found) <= 4:
+            for i, x in enumerate(found):
+                for y in found[i + 1:]:
+                    if abs(x - y * k) <= 0.015:  # VAT and net
+                        rows.add((y, x, round(x + y, 2), 0.0))
+                    if abs(x - y * k / (1 + k)) <= 0.015:  # VAT and gross
+                        rows.add((round(y - x, 2), x, y, 0.0))
+                    if abs(y - x * (1 + k)) <= 0.015:  # net and gross
+                        rows.add((x, round(y - x, 2), y, 0.0))
+        if rows:
+            by_rate.setdefault(rate, set()).update(rows)
+    if not by_rate or len(by_rate) > 6:
+        return None
+    slack = 0.05 + (0.5 if any(ROUNDED.search(ln) for ln in lines) else 0)
+    rates, fits = sorted(by_rate, reverse=True), set()
+    for choice in itertools.product(*[[None, *sorted(by_rate[r], key=str)] for r in rates]):
+        rows = [(r, c) for r, c in zip(rates, choice) if c]
+        if rows and abs(sum(c[2] for _, c in rows) - total) <= slack + sum(c[3] for _, c in rows):
+            fits.add(tuple(rows))
+    if not fits:
+        return None
+    most = max(len(f) for f in fits)
+    best = [f for f in fits if len(f) == most]
+    if len({tuple((r, c[1]) for r, c in f) for f in best}) != 1:
+        return None  # the same total can be reached in two ways: not ours to choose
+    if not any(r > 0 for r, _ in best[0]):
+        return None
+    if len(best[0]) == 1 and best[0][0][1][3]:  # one rate for the whole page: the total is its gross
+        r, c = best[0][0]
+        return [{"rate": int(r) if r == int(r) else r, "net": round(total - c[1], 2), "vat": c[1], "gross": total}]
+    return [{"rate": int(r) if r == int(r) else r, "net": c[0], "vat": c[1], "gross": round(c[2], 2) if c[3] == 0 else None}
+            for r, c in best[0]]
+
+
+def one_rate(vat, total, lines):
+    """The single rate that makes this VAT and this total fit each other, as one row, or None."""
+    said = {float(f"{a}.{b or 0}") for ln in lines for a, b in RATE.findall(ln)}
+    fit = [r for r in sorted(said | {6.0, 12.0, 25.0}) if 0 < r <= 30 and abs(vat - (total - vat) * r / 100) <= 0.02]
+    if len(fit) != 1:
+        return None
+    return [{"rate": int(fit[0]) if fit[0] == int(fit[0]) else fit[0], "net": round(total - vat, 2), "vat": vat, "gross": total}]
+
+
 def find_vat(lines):
     said, other = [], []
     for line in lines:
@@ -188,9 +261,15 @@ def extract(text, today=None):
     total, total_line = find_total(lines)
     out["total"] = total
     out["currency"] = find_currency(lines, total_line)
-    out["vat"] = find_vat(lines)
-    if out["vat"] is None:
-        out["vat"] = vat_by_sum(lines, total)
+    rows = vat_rows(lines, total)
+    if rows:
+        out["vat"] = round(sum(r["vat"] for r in rows), 2)
+    else:
+        out["vat"] = find_vat(lines)
+        if out["vat"] is None:
+            out["vat"] = vat_by_sum(lines, total)
+        rows = one_rate(out["vat"], total, lines) if out["vat"] and total else None
+    out["vat_rates"] = rows
 
     due, stated, plain = None, None, None
     for line in lines:

@@ -36,7 +36,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.5.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.6.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -279,6 +279,10 @@ def t_set_reading(a):
     if not given and "text" not in a:
         raise ValueError("Give at least one field to set (date, total, merchant, ...).")
     merged = {**json.loads(doc["fields"] or "{}"), **given}
+    if "vat" in given and "vat_rates" not in given:
+        merged.pop("vat_rates", None)  # the rows belonged to the old sum
+    if "vat_rates" in given and "vat" not in given:
+        merged.pop("vat", None)  # the sum follows the rows
     merged.pop("confidence", None)  # that was the machine reader's; this reading is the agent's
     if "legible" not in given:
         merged.pop("legible", None)  # decided again from what is known now
@@ -318,7 +322,7 @@ def t_export(_):
     return {"csv": file_link("c", "index"), "valid_minutes": LINK_SECONDS // 60, "rows": b.counts()["documents"],
             "columns": "id, upload, page, pages, file, uploaded_at, taken_at, state, kind, date, total, currency, vat, "
                        "merchant, org_number, card_last4, payment_method, invoice_number, due_date, payment_ref, label, ref, "
-                       "note, sha256",
+                       "note, sha256, vat_rates (rate:vat;rate:vat)",
             "how": "curl -sS -o documents.csv '<csv>'  -- then match it against the bank export with a script"}
 
 
@@ -330,7 +334,10 @@ STATE = {**S, "enum": [s for s in store.STATES if s != "removed"],
                         "failed (file or reader error), stored (kept, not read: no reader on, or a bank export)"}
 KIND = {**S, "enum": list(store.KINDS)}
 READING = {"date": {**S, "description": "YYYY-MM-DD"}, "total": N, "currency": {**S, "description": "SEK, EUR, ..."},
-           "vat": N, "merchant": S, "org_number": S, "card_last4": {**S, "description": "The card's last four digits"},
+           "vat": N, "vat_rates": {"type": "array", "description": "VAT per rate when the page has more than one, e.g. "
+                                   "[{\"rate\": 25, \"net\": 520.80, \"vat\": 130.20, \"gross\": 651.00}]. vat is then their sum.",
+                                   "items": {"type": "object", "properties": {"rate": N, "net": N, "vat": N, "gross": N}}},
+           "merchant": S, "org_number": S, "card_last4": {**S, "description": "The card's last four digits"},
            "payment_method": {**S, "enum": list(store.PAYMENTS)},
            "kind": KIND, "invoice_number": S, "due_date": S, "payment_ref": S,
            "legible": {**B, "description": "false marks the page unreadable"}, "note": S,
@@ -543,7 +550,7 @@ class Handler(BaseHTTPRequestHandler):
                 f = json.loads(doc["fields"] or "{}")
                 return self.say(200, doc=doc["id"], name=doc["name"], page=doc["page"], pages=doc["pages"], state=doc["state"],
                                 picture=doc["type"] != "file" and os.path.exists(b.page_path(doc["sha"], doc["page"])),
-                                fields={k: f.get(k) for k in ("date", "total", "currency", "vat", "merchant", "org_number",
+                                fields={k: f.get(k) for k in ("date", "total", "currency", "vat", "vat_rates", "merchant", "org_number",
                                                               "card_last4", "payment_method", "kind", "invoice_number",
                                                               "due_date", "payment_ref") if f.get(k) is not None},
                                 text=doc["text"] or doc["text_layer"] or "", read_by=doc["reader"])

@@ -204,3 +204,59 @@ def test_when_the_model_fails_the_ocr_reading_stands(both):
 def test_the_address_alone_says_where_the_door_is_and_nothing_else():
     status, _, body = http("GET", "/", key=None)
     assert status == 200 and "personliga länk" in body.decode() and "alfa" not in body.decode()
+
+
+def test_vat_is_given_per_rate_when_the_rows_fit_their_rate_and_the_total():
+    # two tables as the OCR gave them from real receipts, names changed
+    grocery = """Exempel Livs
+Datum:  2026-12-04 14:36:27
+DRYCK  75,52
+PANT BURK 1X2KR  8,00
+TVÅL  20,95
+ATT BETALA ( 9 ARTIKLAR )  78,95
+KORTKÖP  78,95
+************2601
+Moms  Belopp  Ntto  Brutto
+6%  3,28  54.72  58,00
+25%  4,19  13,76  20,95"""
+    f = fields.extract(grocery, TODAY)  # 13,76 is the reader's slip for 16,76: VAT and gross fit 25 %, so the net is worked out
+    assert (f["total"], f["vat"]) == (78.95, 7.47)
+    assert f["vat_rates"] == [{"rate": 25, "net": 16.76, "vat": 4.19, "gross": 20.95},
+                              {"rate": 6, "net": 54.72, "vat": 3.28, "gross": 58.0}]
+    furniture = """Exempel Möbler
+Rabatt 25% på lampor  10,00  40,00
+Total  701,00
+EFT VISA  701,00 SEK
+04/12/2026  13:54:40
+Moms:
+KOD  KURS  NETTO  MOMS
+0  25,0 %  520,80  130,20
+2  6,0%  47,17  2,83"""
+    f = fields.extract(furniture, TODAY)  # net and VAT only, with a code column; the discount line is not a VAT row
+    assert (f["total"], f["vat"]) == (701.0, 133.03)
+    assert f["vat_rates"] == [{"rate": 25, "net": 520.8, "vat": 130.2, "gross": 651.0},
+                              {"rate": 6, "net": 47.17, "vat": 2.83, "gross": 50.0}]
+    # one line per rate with only the VAT: the rates are said, net and gross are not
+    f = fields.extract("Exempel Livs\nTotalt 200,00\nMoms 12% 10,71\nMoms 25% 20,00", TODAY)
+    assert f["vat"] == 30.71 and [(r["rate"], r["vat"], r["net"]) for r in f["vat_rates"]] == [(25, 20.0, None), (12, 10.71, None)]
+    f = fields.extract("Exempel Bygg AB\nFaktura\nMoms 25 % 2 100,51\nAtt betala 10 502,56 kr", TODAY)
+    assert f["vat_rates"] == [{"rate": 25, "net": 8402.05, "vat": 2100.51, "gross": 10502.56}]  # one such line: the total is its gross
+    # one rate on the whole page: found from the VAT and the total alone
+    f = fields.extract("Exempel AB\nNetto  Moms  Brutto\n349,60  87,40  437,00\nSumma 437,00", TODAY)
+    assert f["vat_rates"] == [{"rate": 25, "net": 349.6, "vat": 87.4, "gross": 437.0}]
+    # rows that do not reach the page's total are not believed, and nothing is made up in their place
+    f = fields.extract("Exempel\nTotalt 500,00\n25%  80,00  20,00  100,00", TODAY)
+    assert f["vat"] is None and f["vat_rates"] is None
+    f = fields.extract("Exempel Livs\nTotalt 100,00\nVarav moms 9,00", TODAY)  # a VAT that fits no rate keeps its sum only
+    assert f["vat"] == 9.0 and f["vat_rates"] is None
+    # cash, rounded to a whole krona
+    f = fields.extract("Exempel Kiosk\nAtt betala 100,00\nÖresavrundning -0,30\n12%  89,55  10,75  100,30", TODAY)
+    assert f["vat"] == 10.75 and f["vat_rates"][0]["rate"] == 12
+
+
+def test_an_agent_can_correct_the_vat_rows_and_the_sum_follows():
+    import store
+    f = store.normalise({"total": 701, "vat_rates": [{"rate": "25", "net": "520,80", "vat": 130.2}, {"rate": 6, "vat": 2.83}, "x", {"rate": 300, "vat": 1}]})
+    assert f["vat"] == 133.03 and f["vat_rates"] == [{"rate": 25, "net": 520.8, "vat": 130.2, "gross": None},
+                                                     {"rate": 6, "net": None, "vat": 2.83, "gross": None}]
+    assert store.normalise({"total": 10, "vat": 2})["vat_rates"] is None
