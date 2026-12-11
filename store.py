@@ -31,6 +31,7 @@ MAX_PAGES = 200  # of one PDF
 BIN_DAYS = max(1, int(os.environ.get("BIN_DAYS", "30")))  # how long what an agent removed is kept
 PAGE_PX = 2200   # longest side of a page picture
 TEXT_MAX = 20000
+COMMENT_MAX = 500
 
 HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 TEXT_FILES = {"csv": "text/csv", "txt": "text/plain", "sie": "text/plain", "se": "text/plain"}
@@ -54,14 +55,16 @@ CREATE TABLE IF NOT EXISTS docs(
   state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
   text_layer TEXT, text TEXT, reader TEXT, read_at TEXT,
   date TEXT, total REAL, currency TEXT, merchant TEXT, card_last4 TEXT, kind TEXT, fields TEXT,
-  label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT, was TEXT);
+  label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT, was TEXT,
+  comment TEXT, comment_by TEXT, comment_at TEXT);
 CREATE INDEX IF NOT EXISTS docs_upload ON docs(upload_id);
 CREATE INDEX IF NOT EXISTS docs_state ON docs(state);
 CREATE TABLE IF NOT EXISTS history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER NOT NULL, at TEXT NOT NULL, by TEXT NOT NULL,
   what TEXT NOT NULL, data TEXT);
 """
-LATER = (("uploads", "binned_at"), ("uploads", "binned_by"), ("uploads", "bin_reason"), ("docs", "was"))  # columns a box from before lacks
+LATER = (("uploads", "binned_at"), ("uploads", "binned_by"), ("uploads", "bin_reason"), ("docs", "was"),
+         ("docs", "comment"), ("docs", "comment_by"), ("docs", "comment_at"))  # columns a box from before lacks
 JOIN = ("SELECT d.*, u.name, u.pages, u.uploaded_at, u.by, u.sha, u.bytes, u.mime, u.ext, u.type, u.taken_at, "
         "u.binned_at, u.binned_by, u.bin_reason "
         "FROM docs d JOIN uploads u ON u.id = d.upload_id ")
@@ -313,7 +316,9 @@ class Box:
             if u["duplicate_of"] is None:
                 for d in self.q("SELECT id FROM docs WHERE upload_id=?", (upload_id,)):
                     self.run("UPDATE docs SET state='removed', was=NULL, text=NULL, text_layer=NULL, fields=NULL, date=NULL, "
-                             "total=NULL, currency=NULL, merchant=NULL, card_last4=NULL, kind=NULL WHERE id=?", (d["id"],))
+                             "total=NULL, currency=NULL, merchant=NULL, card_last4=NULL, kind=NULL, comment=NULL, comment_by=NULL, "
+                             "comment_at=NULL WHERE id=?", (d["id"],))
+                    self.run("UPDATE history SET data=NULL WHERE doc_id=?", (d["id"],))  # what was read and written goes with the file
                     self.log(d["id"], by, "removed")
                 for path in [self.original(u["sha"], u["ext"])] + [self.page_path(u["sha"], p) for p in range(1, u["pages"] + 1)]:
                     if os.path.exists(path):
@@ -438,6 +443,19 @@ class Box:
                       f["date"], f["total"], f["currency"], f["merchant"], f["card_last4"], f["kind"], doc_id))
             return state, f
 
+    def comment(self, doc_id, text, by):
+        """The line a person or an agent writes on a document, for the other to read: what the
+        purchase was for, a question, an answer. One line, anyone may change it, and the wording
+        before goes to the history."""
+        text = re.sub(r"\s+", " ", str(text or "")).strip()[:COMMENT_MAX] or None
+        with self.lock:
+            old = self.one("SELECT comment, comment_by FROM docs WHERE id=?", (doc_id,))
+            if old["comment"] != text:
+                self.run("UPDATE docs SET comment=?, comment_by=?, comment_at=? WHERE id=?",
+                         (text, by if text else None, now() if text else None, doc_id))
+                self.log(doc_id, by, "comment", {"comment": text, "before": old["comment"], "before_by": old["comment_by"]})
+        return text
+
     def mark(self, doc_id, label, ref, note, by):
         self.run("UPDATE docs SET label=?, ref=?, note=?, labelled_by=?, labelled_at=? WHERE id=?",
                  (label or None, ref or None, note or None, by, now(), doc_id))
@@ -462,7 +480,7 @@ class Box:
 
         if a.get("text"):
             add(r"(fold(d.text) LIKE ? ESCAPE '\' OR fold(d.text_layer) LIKE ? ESCAPE '\' OR fold(d.merchant) LIKE ? ESCAPE '\' "
-                r"OR fold(u.name) LIKE ? ESCAPE '\')", *[like(a["text"])] * 4)
+                r"OR fold(u.name) LIKE ? ESCAPE '\' OR fold(d.comment) LIKE ? ESCAPE '\')", *[like(a["text"])] * 5)
         if a.get("merchant"):
             add(r"fold(d.merchant) LIKE ? ESCAPE '\'", like(a["merchant"]))
         if a.get("card_last4"):
@@ -488,6 +506,8 @@ class Box:
                 if not day:
                     raise ValueError(f"{key} must be YYYY-MM-DD")
                 add(f"d.date {op} ?", day)
+        if a.get("commented"):
+            add("d.comment IS NOT NULL")
         if a.get("without_total"):
             add("d.total IS NULL AND d.state = 'read'")
         if a.get("possible_duplicates"):
@@ -523,7 +543,7 @@ class Box:
     def export_csv(self):
         head = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
                 "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "invoice_number", "due_date", "payment_ref",
-                "label", "ref", "note", "sha256", "vat_rates"]
+                "label", "ref", "note", "sha256", "vat_rates", "comment"]
         out = io.StringIO()
         w = csv.writer(out)
         w.writerow(head)
@@ -535,7 +555,7 @@ class Box:
                         f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
                         f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
                         r["note"] or "", r["sha"],
-                        ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or [])])
+                        ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or []), r["comment"] or ""])
         return out.getvalue().encode("utf-8-sig")
 
 

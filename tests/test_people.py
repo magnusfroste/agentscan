@@ -269,3 +269,32 @@ def test_a_box_from_before_the_bin_gets_its_columns():
     b = store.Box("fromolden")
     assert b.bin(1, "agent:x", "old") == [1] and b.counts()["in_bin"] == 1 and b.restore(1, "person") == [1]
     assert b.counts()["read"] == 1
+
+
+def test_a_person_and_an_agent_write_on_the_same_line_of_a_receipt():
+    from conftest import ok
+    cookie = session()
+    FAKE.answer = {"text": "EXEMPEL\nTOTALT 701,00", "date": "2026-12-04", "total": 701.0, "merchant": "Exempel Möbler", "legible": True}
+    out = json.loads(person_upload("blandat.jpg", jpeg("mixed purchase"), cookie=cookie)[2])
+    settle()
+    doc, up = out["documents"][0], out["upload"]
+    page = {**cookie, "X-Scan": "1"}
+    said = "Godiset är privat, resten kontor".encode()
+    assert http("POST", f"/upload/comment?id={doc}", raw=said, key=None, headers=cookie)[0] == 403
+    assert http("POST", f"/upload/comment?id={doc}", raw=said, key=None, headers={**session("beta"), "X-Scan": "1"})[0] == 404
+    assert http("POST", f"/upload/comment?id={doc}", raw=b"x" * 5000, key=None, headers=page)[0] == 413
+    status, _, body = http("POST", f"/upload/comment?id={doc}", raw=said, key=None, headers=page)
+    assert status == 200 and json.loads(body)["comment"] == "Godiset är privat, resten kontor"
+    assert next(r for r in listing(cookie)["rows"] if r["doc"] == doc)["comment"] == "Godiset är privat, resten kontor"
+    found = json.loads(http("GET", "/upload/list?q=godiset", key=None, headers=cookie)[2])["rows"]
+    assert [r["doc"] for r in found] == [doc]  # the page's search reads the comment too
+    r = ok("read_document", id=doc)  # the agent sees it, and who wrote it
+    assert (r["comment"], r["comment_by"]) == ("Godiset är privat, resten kontor", "person")
+    ok("comment_document", id=doc, comment="58 kr privat, 643 kr kontor. Stämmer det?")
+    seen = json.loads(http("GET", f"/upload/doc/{doc}", key=None, headers=cookie)[2])
+    assert seen["comment"].startswith("58 kr privat") and seen["comment_by"] == "agent:hermes"
+    # taken back by the person: the comment and everything that was written about the file go with it
+    assert http("POST", f"/upload/remove?id={up}", key=None, headers=page)[0] == 200
+    b = store.box("alfa")
+    assert b.one("SELECT comment FROM docs WHERE id=?", (doc,))["comment"] is None
+    assert all(h["data"] is None for h in b.q("SELECT data FROM history WHERE doc_id=?", (doc,)))

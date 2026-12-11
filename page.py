@@ -40,6 +40,8 @@ TEXT = {
         "f_due_date": "Förfaller", "f_payment_ref": "Betalreferens",
         "v_card": "kort", "v_cash": "kontant", "v_swish": "Swish", "v_invoice": "faktura", "v_other": "annat",
         "v_receipt": "kvitto", "v_credit_note": "kreditfaktura", "v_statement": "kontoutdrag",
+        "c_add": "Lägg till kommentar", "c_edit": "Ändra", "c_save": "Spara", "c_cancel": "Avbryt",
+        "c_hint": "Till exempel vad köpet gällde", "c_by": "skrivet av {by}",
         "remove": "Ta bort", "confirm": "Ta bort filen? Den raderas.", "empty": "Inget uppladdat ännu.",
         "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
     },
@@ -73,6 +75,8 @@ TEXT = {
         "f_due_date": "Due", "f_payment_ref": "Payment reference",
         "v_card": "card", "v_cash": "cash", "v_swish": "Swish", "v_invoice": "invoice", "v_other": "other",
         "v_receipt": "receipt", "v_credit_note": "credit note", "v_statement": "statement",
+        "c_add": "Add a comment", "c_edit": "Change", "c_save": "Save", "c_cancel": "Cancel",
+        "c_hint": "For example what the purchase was for", "c_by": "written by {by}",
         "remove": "Remove", "confirm": "Remove the file? It is deleted.", "empty": "Nothing uploaded yet.",
         "expired": "Open your personal link again", "expired_text": "This page is only reached with the link you were given. Open it once more.",
     },
@@ -148,7 +152,7 @@ def upload_page(box, lang):
 <dialog id="view" aria-labelledby="view-name">
 <div class="bar"><span id="view-name"></span><button id="view-close" type="button">{html.escape(t["close"])}</button></div>
 <div class="sheet"><img id="view-img" alt=""><div class="side">
-<p id="view-state"></p><dl id="view-facts"></dl><p class="hint" id="view-hint">{html.escape(t["check"])}</p>
+<p id="view-state"></p><dl id="view-facts"></dl><div id="view-comment"></div><p class="hint" id="view-hint">{html.escape(t["check"])}</p>
 <details><summary>{html.escape(t["all_text"])}</summary><pre id="view-text"></pre></details>
 </div></div></dialog><script src="/static/app.js?v={VERSION}"></script></body></html>""".encode()
 
@@ -185,6 +189,14 @@ h1{font-size:1.15rem;line-height:1.2;margin:.25rem 0 .75rem;font-weight:600}
 #list img,#list .ph{width:3.5rem;height:3.5rem;object-fit:cover;border-radius:.5rem;background:var(--line)}
 #list .name{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
 #list .what{font-weight:600;overflow-wrap:anywhere}
+#list li>div{min-width:0}
+#list .note{font-size:.8rem;color:var(--muted);font-style:italic;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#view-comment{margin:.75rem 0 0}
+#view-comment .said{margin:0 0 .15rem;font-size:.9rem;font-style:italic;color:var(--muted);overflow-wrap:anywhere}
+.quiet-link{border:0;background:none;padding:.35rem 0;font:inherit;font-size:.85rem;color:var(--muted);text-decoration:underline;cursor:pointer}
+#view-comment textarea{width:100%;font:inherit;font-size:.95rem;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.5rem .6rem;resize:vertical}
+#view-comment .row{display:flex;gap:1rem;align-items:center;margin-top:.35rem}
+#view-comment .save{border:1px solid var(--line);background:var(--card);color:var(--fg);font:inherit;font-size:.9rem;font-weight:600;padding:.4rem .9rem;border-radius:.6rem;cursor:pointer}
 #list .why{font-size:.85rem;color:var(--warn);overflow-wrap:anywhere}
 #list .facts{font-size:.9rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #list .unreadable .what,#list .duplicate .what{color:var(--warn)}
@@ -290,6 +302,7 @@ JS = r"""(function () {
       if (r.bin) mid.appendChild(el('div', 'why', fill(T.bin_by, { by: String(r.bin.by || '').replace(/^agent:/, ''), reason: r.bin.reason || '' })
         + ' · ' + (r.bin.days_left ? fill(T.bin_left, { n: r.bin.days_left }) : T.bin_last)));
       mid.appendChild(el('div', 'name', r.name + (r.pages > 1 ? ' · ' + T.s_page + ' ' + r.page + '/' + r.pages : '')));
+      if (r.comment) mid.appendChild(el('div', 'note', '\u270e ' + r.comment));
       li.appendChild(pic); li.appendChild(mid);
       if (r.doc) {
         li.classList.add('open'); li.tabIndex = 0; li.setAttribute('role', 'button');
@@ -331,6 +344,34 @@ JS = r"""(function () {
     if (k === 'payment_method' || k === 'kind') return T['v_' + f[k]] || f[k];
     return f[k];
   }
+  // The comment: one quiet line under the fields. The person and the agent both read and change it.
+  function comment(d, editing) {
+    var box = $('view-comment'); box.textContent = ''; box.hidden = d.state === 'binned';
+    function link(text, act) { var b = el('button', 'quiet-link', text); b.type = 'button'; b.addEventListener('click', act); return b; }
+    if (!editing) {
+      if (d.comment) {
+        var by = d.comment_by && d.comment_by !== 'person' ? ' (' + fill(T.c_by, { by: d.comment_by.replace(/^agent:/, '') }) + ')' : '';
+        box.appendChild(el('p', 'said', d.comment + by));
+      }
+      box.appendChild(link(d.comment ? T.c_edit : T.c_add, function () { comment(d, true); }));
+      return;
+    }
+    var ta = el('textarea'); ta.maxLength = 500; ta.rows = 2; ta.placeholder = T.c_hint; ta.value = d.comment || '';
+    ta.setAttribute('aria-label', T.c_add);
+    var row = el('div', 'row');
+    var save = el('button', 'save', T.c_save); save.type = 'button';
+    save.addEventListener('click', function () {
+      save.disabled = true;
+      fetch('/upload/comment?id=' + d.doc, { method: 'POST', headers: HEAD, body: ta.value, credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (!j) { save.disabled = false; return; }
+          d.comment = j.comment; d.comment_by = j.comment ? 'person' : null; comment(d, false); refresh();
+        }).catch(function () { save.disabled = false; });
+    });
+    row.appendChild(save); row.appendChild(link(T.c_cancel, function () { comment(d, false); }));
+    box.appendChild(ta); box.appendChild(row); ta.focus();
+  }
   function show(id) {
     fetch('/upload/doc/' + id, { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
       if (!d) return;
@@ -347,6 +388,7 @@ JS = r"""(function () {
       });
       if (d.state === 'read' && d.fields.total == null) { dl.appendChild(el('dt', null, T.f_total)); dl.appendChild(el('dd', 'missing', T.s_nototal)); }
       if (d.read_by) { dl.appendChild(el('dt', null, T.read_by)); dl.appendChild(el('dd', 'quiet', d.read_by)); }
+      comment(d, false);
       $('view-hint').hidden = d.state !== 'read';
       $('view-text').textContent = d.text; $('view-text').parentNode.hidden = !d.text; $('view-text').parentNode.open = false;
       var v = $('view'); if (!v.open) v.showModal(); v.scrollTop = 0;

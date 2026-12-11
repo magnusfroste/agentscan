@@ -52,7 +52,9 @@ The link sets a session cookie for 30 days and takes the code out of the address
 
 The list can be searched (file name, merchant, date and the text on the receipt), narrowed to what needs a second look, and sorted by upload, receipt date, total or name.
 
-Tap a row to see the page larger next to everything that was read from it: a visual check, nothing to fill in.
+Tap a row to see the page larger next to everything that was read from it: a visual check, nothing that has to be filled in.
+
+Under the fields is one quiet line for a comment: what the purchase was for, what is private in a mixed one. The agent reads it, may change it or answer on the same line, and the page shows who wrote last. The wording before is kept in the document's history.
 
 The page can be put on a phone's home screen, where it gets its own picture and opens like an app. An app on the home screen has its own cookies, so it starts at the person's link: the app manifest, which only someone already inside can fetch, says what that link is. The page itself never does.
 
@@ -90,6 +92,7 @@ Give the service two cores and 2 GB of memory if it is to read phone photos; it 
 | `get_image` | The page's picture, as an image |
 | `set_reading` | Correct or fill in fields; the earlier reading goes to the history |
 | `mark_document` | What the agent decided: a label, a reference (the bank line, the voucher), a note |
+| `comment_document` | Write or change the comment line that the person and the agent share |
 | `remove_document` | Put a file in the bin, with a reason; deleted after 30 days |
 | `restore_document` | Bring a file back from the bin as it was |
 | `reread` | Send one page, or all failed ones, through the reader again |
