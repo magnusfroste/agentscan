@@ -202,3 +202,28 @@ def test_the_list_can_be_searched_by_what_is_written_on_the_receipt():
     assert found("finns inte") == [] and found("100%") == []
     body = http("GET", "/upload", key=None, headers=cookie)[2].decode()
     assert 'id="q"' in body and 'id="filter"' in body and 'id="sort"' in body and "<svg" in body
+
+
+def test_the_home_screen_app_has_a_picture_and_starts_at_the_persons_link():
+    import io
+    import page
+    from PIL import Image
+    cookie, code = session(), server.upload_code("alfa")
+    status, headers, body = http("GET", "/upload", key=None, headers=cookie)
+    assert f'rel="apple-touch-icon" href="/static/icon-180.png?v={page.VERSION}"' in body.decode()
+    assert 'rel="manifest" href="/upload/app.webmanifest" crossorigin="use-credentials"' in body.decode()
+    assert code not in body.decode() and "manifest-src 'self'" in headers["Content-Security-Policy"]
+    status, headers, png = http("GET", f"/static/icon-180.png?v={page.VERSION}", key=None)  # a phone asks without the cookie
+    assert status == 200 and headers["Content-Type"] == "image/png" and "immutable" in headers["Cache-Control"]
+    picture = Image.open(io.BytesIO(png))
+    assert picture.size == (180, 180) and picture.mode == "RGB"  # square, no transparency
+    assert http("GET", "/static/icon-999.png", key=None)[0] == 404
+    # the app on the home screen has its own cookies: it has to come in through the link, and only
+    # someone already inside is told what the link is
+    assert http("GET", "/upload/app.webmanifest", key=None)[0] == 401
+    status, headers, app = http("GET", "/upload/app.webmanifest", key=None, headers=cookie)
+    app = json.loads(app)
+    assert status == 200 and headers["Cache-Control"] == "no-store" and headers["Content-Type"] == "application/manifest+json"
+    assert app["start_url"] == f"/u/{code}" and app["scope"] == "/" and app["display"] == "standalone"
+    assert app["short_name"] == "Skanna" and {i["sizes"] for i in app["icons"]} == {"192x192", "512x512"}
+    assert http("GET", "/upload/app.webmanifest", key=None, headers=session("beta"))[2] != json.dumps(app).encode()
