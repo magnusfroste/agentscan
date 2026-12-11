@@ -2,6 +2,8 @@
 !server.py
 !store.py
 !reader.py
+!ocr.py
+!fields.py
 !page.py
 !entrypoint.sh
 !requirements.txt

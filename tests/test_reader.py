@@ -1,0 +1,180 @@
+"""The built-in reader: OCR on this machine, fields by rules, and a vision model only for what is left unclear."""
+import datetime
+import hashlib
+import io
+import json
+
+import pytest
+
+import fields
+import ocr
+import reader
+import store
+from conftest import FAKE, http, jpeg, ok, person_upload, receipt, settle
+
+TODAY = datetime.date(2026, 12, 11)
+
+
+@pytest.fixture
+def builtin(monkeypatch):
+    """The service as it runs by default: OCR on, no vision model."""
+    if not ocr.available():
+        pytest.skip("rapidocr is not installed")
+    monkeypatch.setattr(reader, "OCR", True)
+    monkeypatch.setattr(reader, "BASE", "")
+
+
+def upload(data, name="kvitto.jpg"):
+    doc = json.loads(person_upload(name, data)[2])["documents"][0]
+    settle(timeout=120)
+    return doc
+
+
+# --- the rules ------------------------------------------------------------------------------------
+
+def test_a_swedish_receipt():
+    f = fields.extract("""Exempel Livs Örsundsbro
+Org.nr 556100-0001
+Kvitto 2026-11-14 kl 14:32
+Bensin 95  412,00
+Kött & Grönsaker  89,50
+Moms 25%  87,40
+TOTALT  526,50 SEK
+Kort: **** **** **** 7129""", TODAY)
+    assert (f["total"], f["currency"], f["vat"], f["date"]) == (526.5, "SEK", 87.4, "2026-11-14")
+    assert (f["merchant"], f["org_number"], f["card_last4"], f["kind"]) == ("Exempel Livs Örsundsbro", "556100-0001", "7129", "receipt")
+
+
+def test_a_card_slip_with_a_short_date():
+    f = fields.extract("""KVITTO
+Exempel Bageri AB
+Tel: 018-123456
+26-10-05 13:22
+KÖP  135,00 SEK
+Varav moms 12%  14,46
+Mastercard ************7129""", TODAY)
+    assert (f["total"], f["date"], f["vat"], f["card_last4"], f["merchant"]) == (135.0, "2026-10-05", 14.46, "7129", "Exempel Bageri AB")
+    assert f["payment_method"] == "card"
+    assert fields.extract("Exempel Loppis\n2026-11-01\nBetalt med Swish\nSumma 80,00", TODAY)["payment_method"] == "swish"
+    assert fields.extract("Exempel Kiosk\nTotalt 20,00\nKontant 20,00", TODAY)["payment_method"] == "cash"
+
+
+def test_an_invoice():
+    f = fields.extract("""FAKTURA
+Exempel Bygg AB
+Fakturanummer: 2026-118
+Fakturadatum 2026-09-30   Förfallodatum 2026-10-30
+Summa exkl. moms 8 402,05
+Moms 25 % 2 100,51
+Att betala 10 502,56 kr
+Bankgiro 123-4567   OCR 202611800017""", TODAY)
+    assert (f["kind"], f["total"], f["vat"], f["date"], f["due_date"]) == ("invoice", 10502.56, 2100.51, "2026-09-30", "2026-10-30")
+    assert (f["invoice_number"], f["payment_ref"], f["currency"]) == ("2026-118", "OCR 202611800017, BG 123-4567", "SEK")
+
+
+def test_an_english_receipt():
+    f = fields.extract("""The Example Cafe
+Date: 14/11/2026
+Subtotal 7.75
+VAT 20% 1.55
+Total £9.30
+Card ending XXXX 4455""", TODAY)
+    assert (f["total"], f["currency"], f["vat"], f["date"], f["card_last4"]) == (9.3, "GBP", 1.55, "2026-11-14", "4455")
+
+
+def test_the_total_is_never_guessed():
+    f = fields.extract("Parkering Exempel\n2026-11-02 08:15\nZon 3  45,00\nTack och välkommen åter", TODAY)
+    assert f["total"] is None and f["date"] == "2026-11-02" and "total" in f["note"]
+    f = fields.extract("Exempel Livs\nTotalt 200,00\nKontant mottaget 500,00\nTillbaka 300,00\nMoms 12% 10,71\nMoms 25% 20,00", TODAY)
+    assert f["total"] == 200.0 and f["vat"] == 30.71  # not the cash handed over; two VAT rates add up
+    f = fields.extract("Exempel AB\nNetto  Moms  Brutto\n349,60  87,40  437,00\nSumma 437,00", TODAY)
+    assert f["total"] == 437.0 and f["vat"] is None  # which of three amounts is the VAT is not guessed
+    assert fields.extract("Exempel\nDatum 2031-01-01\nTotalt 10,00", TODAY)["date"] is None  # not a day that has not been
+
+
+# --- the eyes -------------------------------------------------------------------------------------
+
+def test_a_photographed_receipt_is_read_with_its_swedish_letters(builtin):
+    doc = upload(receipt())
+    r = ok("read_document", id=doc)
+    assert r["state"] == "read" and r["read_by"].startswith("rapidocr")
+    assert (r["total"], r["date"], r["card_last4"], r["vat"], r["currency"]) == (526.5, "2026-11-14", "7129", 87.4, "SEK")
+    assert r["merchant"] == "Exempel Livs Örsundsbro" and "Kött & Grönsaker" in r["text"] and not FAKE.calls
+    assert r["payment_method"] == "card" and r["confidence"] > 0.9
+    hit = ok("search_documents", total=526.5, date="2026-11-15", days=2)["documents"][0]
+    assert hit["id"] == doc and hit["vat"] == 87.4 and hit["source"] == "person"
+    found = ok("search_documents", text="grönsaker")["documents"][0]
+    assert "Kött & Grönsaker" in found["snippet"] and len(found["snippet"]) < 220
+    listed = ok("list_documents", merchant="örsundsbro", total_min=500, total_max=600, date_from="2026-11-01")["documents"]
+    assert doc in [d["id"] for d in listed]
+    status = ok("status")
+    assert {"merchant": "Exempel Livs Örsundsbro", "documents": 1, "total": 526.5} in status["merchants"]
+
+
+def test_a_photo_taken_askew_still_gets_its_lines_right(builtin):
+    r = ok("read_document", id=upload(receipt(tilt=4)))
+    assert r["total"] == 526.5 and r["vat"] == 87.4
+    assert any(ln.startswith("Bensin 95") and ln.endswith("412,00") for ln in r["text"].splitlines())  # price after article
+
+
+def test_a_photo_lying_on_its_side_is_read_and_its_picture_set_upright(builtin):
+    from PIL import Image
+    data = receipt(quarter_turns=1)
+    doc = upload(data)
+    r = ok("read_document", id=doc)
+    assert r["state"] == "read" and r["total"] == 526.5
+    b = store.box("alfa")
+    sha = hashlib.sha256(data).hexdigest()
+    with Image.open(b.page_path(sha, 1)) as im:
+        assert im.height > im.width  # the page's picture stands up
+    with Image.open(io.BytesIO(open(b.original(sha, "jpg"), "rb").read())) as im:
+        assert im.width > im.height  # the original lies as it was taken
+
+
+def test_a_picture_with_nothing_to_read_is_said_to_be_unreadable(builtin):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 1000), (200, 195, 190)).save(buf, "JPEG")
+    r = ok("read_document", id=upload(buf.getvalue(), "blank.jpg"))
+    assert r["state"] == "unreadable" and "total" not in r
+
+
+def test_read_but_no_total_is_listed_for_the_agent(builtin):
+    doc = upload(receipt(["Parkering Exempel", "2026-11-02 08:15", "Zon 3", "Tack och välkommen åter"]), "p.jpg")
+    assert ok("read_document", id=doc)["state"] == "read"
+    assert doc in [d["id"] for d in ok("list_documents", without_total=True)["documents"]]
+    assert ok("status")["without_total"] >= 1
+    assert ok("reread", id=doc)["queued"] == 1  # the built-in reader can be run again
+    settle(timeout=120)
+    assert "built-in OCR" in ok("status")["reader"]
+
+
+# --- a vision model for what is left unclear --------------------------------------------------------
+
+@pytest.fixture
+def both(monkeypatch):
+    if not ocr.available():
+        pytest.skip("rapidocr is not installed")
+    monkeypatch.setattr(reader, "OCR", True)
+
+
+def test_the_model_is_not_asked_about_a_page_the_ocr_read(both):
+    r = ok("read_document", id=upload(receipt(["Exempel Kiosk", "2026-11-03", "Totalt 42,00 kr"]), "k.jpg"))
+    assert r["total"] == 42.0 and r["read_by"].startswith("rapidocr") and not FAKE.calls
+
+
+def test_the_model_is_asked_about_a_page_the_ocr_left_unclear(both):
+    FAKE.answer = {"text": "Parkering", "date": "2026-11-02", "total": 45.0, "currency": "SEK", "merchant": "Parkering Exempel", "legible": True}
+    r = ok("read_document", id=upload(receipt(["Parkering Exempel", "2026-11-02 08:15", "Zon 3   45,00"]), "p2.jpg"))
+    assert r["total"] == 45.0 and r["read_by"] == "fake-eyes" and len(FAKE.calls) == 1 and FAKE.calls[0]["image"]
+
+
+def test_when_the_model_fails_the_ocr_reading_stands(both):
+    FAKE.fail = 5
+    r = ok("read_document", id=upload(receipt(["Parkering Exempel Norr", "2026-11-04 08:15", "Zon 4   45,00"]), "p3.jpg"))
+    assert r["state"] == "read" and r["date"] == "2026-11-04" and "total" not in r and r["read_by"].startswith("rapidocr")
+
+
+def test_the_address_alone_says_where_the_door_is_and_nothing_else():
+    status, _, body = http("GET", "/", key=None)
+    assert status == 200 and "personliga länk" in body.decode() and "alfa" not in body.decode()

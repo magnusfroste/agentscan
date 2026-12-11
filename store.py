@@ -34,8 +34,9 @@ TEXT_MAX = 20000
 HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 TEXT_FILES = {"csv": "text/csv", "txt": "text/plain", "sie": "text/plain", "se": "text/plain"}
 STATES = ("queued", "read", "unreadable", "failed", "stored", "removed")
-FIELDS = ("date", "total", "currency", "vat", "merchant", "org_number", "card_last4", "kind",
+FIELDS = ("date", "total", "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "kind",
           "invoice_number", "due_date", "payment_ref", "legible", "note")
+PAYMENTS = ("card", "cash", "swish", "invoice", "other")
 KINDS = ("receipt", "invoice", "credit_note", "statement", "other")
 COLUMNS = ("date", "total", "currency", "merchant", "card_last4", "kind")  # of FIELDS, also columns
 
@@ -155,6 +156,10 @@ def normalise(raw):
     out["card_last4"] = card[-4:] if len(card) >= 4 else None
     kind = (text("kind", 20) or "").lower()
     out["kind"] = kind if kind in KINDS else None
+    paid = (text("payment_method", 20) or "").lower()
+    out["payment_method"] = paid if paid in PAYMENTS else None
+    sure = raw.get("confidence")  # how sure the built-in reader was of the letters, 0-1
+    out["confidence"] = round(float(sure), 2) if isinstance(sure, (int, float)) and not isinstance(sure, bool) and 0 <= sure <= 1 else None
     legible = raw.get("legible")
     out["legible"] = bool(legible) if isinstance(legible, bool) else out["total"] is not None or out["date"] is not None
     return out
@@ -188,6 +193,8 @@ class Box:
         self.db = sqlite3.connect(os.path.join(self.dir, "index.sqlite"), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        # SQLite's own LIKE only knows that A is a: Ö would not find ö
+        self.db.create_function("fold", 1, lambda v: v.casefold() if isinstance(v, str) else v, deterministic=True)
         self.db.executescript(SCHEMA)
 
     # --- small helpers ------------------------------------------------------------------------
@@ -325,6 +332,14 @@ class Box:
             os.replace(out + ".tmp", out)
         return out
 
+    def turn(self, doc, quarter_turns):
+        """Set the page's picture upright (the picture, never the original)."""
+        from PIL import Image
+        path = self.page_path(doc["sha"], doc["page"])
+        with Image.open(path) as im:
+            im.rotate(90 * quarter_turns, expand=True).save(path + ".tmp", "JPEG", quality=88)
+        os.replace(path + ".tmp", path)
+
     def picture(self, doc, px):
         """The page's picture as JPEG bytes, at most px on its longest side; None if there is none yet."""
         from PIL import Image
@@ -379,12 +394,14 @@ class Box:
             add("d.kind = ?", a["kind"])
         if a.get("label") is not None:
             add("d.label = ?", a["label"]) if a["label"] else add("d.label IS NULL")
+        def like(value):
+            return "%" + str(value).casefold().replace("\\", r"\\").replace("%", r"\%").replace("_", r"\_") + "%"
+
         if a.get("text"):
-            like = "%" + str(a["text"]).replace("%", r"\%").replace("_", r"\_") + "%"
-            add(r"(d.text LIKE ? ESCAPE '\' OR d.text_layer LIKE ? ESCAPE '\' OR d.merchant LIKE ? ESCAPE '\' "
-                r"OR u.name LIKE ? ESCAPE '\')", like, like, like, like)
+            add(r"(fold(d.text) LIKE ? ESCAPE '\' OR fold(d.text_layer) LIKE ? ESCAPE '\' OR fold(d.merchant) LIKE ? ESCAPE '\' "
+                r"OR fold(u.name) LIKE ? ESCAPE '\')", *[like(a["text"])] * 4)
         if a.get("merchant"):
-            add(r"d.merchant LIKE ? ESCAPE '\'", "%" + str(a["merchant"]).replace("%", r"\%").replace("_", r"\_") + "%")
+            add(r"fold(d.merchant) LIKE ? ESCAPE '\'", like(a["merchant"]))
         if a.get("card_last4"):
             add("d.card_last4 = ?", str(a["card_last4"])[-4:])
         if a.get("total") is not None:
@@ -408,6 +425,8 @@ class Box:
                 if not day:
                     raise ValueError(f"{key} must be YYYY-MM-DD")
                 add(f"d.date {op} ?", day)
+        if a.get("without_total"):
+            add("d.total IS NULL AND d.state = 'read'")
         if a.get("possible_duplicates"):
             add("d.date IS NOT NULL AND d.total IS NOT NULL AND (SELECT COUNT(*) FROM docs x WHERE x.state='read' "
                 "AND x.date = d.date AND x.total = d.total AND x.id != d.id) > 0")
@@ -424,14 +443,22 @@ class Box:
         marked = self.one("SELECT COUNT(*) AS n FROM docs WHERE label IS NOT NULL AND state != 'removed'")["n"]
         twins = self.one("SELECT COUNT(*) AS n FROM docs d WHERE d.state='read' AND d.date IS NOT NULL AND d.total IS NOT NULL "
                          "AND (SELECT COUNT(*) FROM docs x WHERE x.state='read' AND x.date=d.date AND x.total=d.total AND x.id!=d.id) > 0")["n"]
-        return {"files": up["files"], "same_file_again": up["dups"] or 0,
+        blank = self.one("SELECT COUNT(*) AS n FROM docs WHERE state='read' AND total IS NULL")["n"]
+        return {"files": up["files"], "same_file_again": up["dups"] or 0, "without_total": blank,
                 "documents": sum(n for s, n in states.items() if s != "removed"),
                 **{s: states.get(s, 0) for s in STATES}, "marked": marked, "possible_duplicates": twins,
                 "dates": [span["a"], span["b"]] if span["a"] else None, "bytes": self.used()}
 
+    def merchants(self, limit=30):
+        """Who the read documents are from: how many each, and what they add up to."""
+        return [{"merchant": r["merchant"], "documents": r["n"], "total": round(r["sum"], 2) if r["sum"] is not None else None}
+                for r in self.q("SELECT MIN(merchant) AS merchant, COUNT(*) AS n, SUM(total) AS sum FROM docs "
+                                "WHERE state='read' AND merchant IS NOT NULL GROUP BY fold(merchant) "
+                                "ORDER BY n DESC, sum DESC LIMIT ?", (limit,))]
+
     def export_csv(self):
         head = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
-                "currency", "vat", "merchant", "org_number", "card_last4", "invoice_number", "due_date", "payment_ref",
+                "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "invoice_number", "due_date", "payment_ref",
                 "label", "ref", "note", "sha256"]
         out = io.StringIO()
         w = csv.writer(out)
@@ -441,7 +468,7 @@ class Box:
             w.writerow([r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
                         r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",
                         r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
-                        f.get("org_number") or "", r["card_last4"] or "", f.get("invoice_number") or "",
+                        f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
                         f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
                         r["note"] or "", r["sha"]])
         return out.getvalue().encode("utf-8-sig")
