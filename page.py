@@ -303,6 +303,12 @@ JS = r"""(function () {
   }
   var ORDER = ['merchant', 'date', 'total', 'vat', 'payment_method', 'card_last4', 'org_number', 'kind', 'invoice_number', 'due_date', 'payment_ref'];
   function value(k, f) {
+    if (k === 'vat' && f.vat_rates && f.vat_rates.length) {  // per rate, as the bookkeeping wants it
+      var one = f.vat_rates.length === 1;
+      return money(f.vat, f.currency) + ' (' + f.vat_rates.map(function (r) {
+        return Number(r.rate).toLocaleString(lang) + '\u00a0%' + (one ? '' : ': ' + money(r.vat));
+      }).join(' · ') + ')';
+    }
     if (k === 'total' || k === 'vat') return money(f[k], k === 'total' || f.currency ? f.currency : null);
     if (k === 'card_last4') return '•••• ' + f[k];
     if (k === 'payment_method' || k === 'kind') return T['v_' + f[k]] || f[k];

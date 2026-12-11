@@ -167,3 +167,14 @@ def test_what_a_reader_says_is_tidied_not_trusted():
     assert f["card_last4"] == "7129" and f["kind"] is None and f["merchant"] == "A B" and f["legible"] is True
     assert store.number("1,234.50") == 1234.5 and store.number("abc") is None and store.number(True) is None
     assert reader.parse('<think>hmm</think>Here: {"total": 1}')["total"] == 1
+
+
+def test_vat_rows_set_by_an_agent_carry_their_sum_and_go_when_the_sum_is_set_alone():
+    doc = upload("two-rates", total=701.0)
+    r = ok("set_reading", id=doc, vat_rates=[{"rate": 25, "net": 520.8, "vat": 130.2, "gross": 651.0}, {"rate": 6, "vat": 2.83}])
+    assert r["vat"] == 133.03 and [v["rate"] for v in r["vat_rates"]] == [25, 6]
+    assert ok("read_document", id=doc)["vat_rates"][0]["net"] == 520.8
+    row = next(ln for ln in fetch(ok("export_csv")["csv"]).decode("utf-8-sig").splitlines() if ln.startswith(f"{doc},"))
+    assert row.endswith("25:130.20;6:2.83")
+    r = ok("set_reading", id=doc, vat=140.0)  # a new sum alone: the old rows no longer belong to it
+    assert r["vat"] == 140.0 and "vat_rates" not in r
