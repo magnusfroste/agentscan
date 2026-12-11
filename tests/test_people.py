@@ -227,3 +227,45 @@ def test_the_home_screen_app_has_a_picture_and_starts_at_the_persons_link():
     assert app["start_url"] == f"/u/{code}" and app["scope"] == "/" and app["display"] == "standalone"
     assert app["short_name"] == "Skanna" and {i["sizes"] for i in app["icons"]} == {"192x192", "512x512"}
     assert http("GET", "/upload/app.webmanifest", key=None, headers=session("beta"))[2] != json.dumps(app).encode()
+
+
+def test_the_bin_shows_on_the_page_and_the_person_can_take_a_file_back():
+    from conftest import ok
+    cookie = session()
+    FAKE.answer = {"text": "EXEMPEL\nTOTALT 55,00", "date": "2026-06-01", "total": 55.0, "merchant": "Exempel Korg", "legible": True}
+    out = json.loads(person_upload("korg.jpg", jpeg("for the bin"), cookie=cookie)[2])
+    settle()
+    doc, up = out["documents"][0], out["upload"]
+    files = listing(cookie)["counts"]["files"]
+    ok("remove_document", id=doc, reason="dubblett")
+    data = listing(cookie)
+    row = next(r for r in data["rows"] if r["doc"] == doc)
+    assert row["state"] == "binned" and row["bin"]["reason"] == "dubblett" and row["bin"]["was"] == "read" and row["merchant"] == "Exempel Korg"
+    assert data["counts"]["files"] == files - 1 and data["counts"]["in_bin"] >= 1
+    assert http("POST", f"/upload/restore?id={up}", key=None, headers=cookie)[0] == 403  # not without the page's header
+    assert http("POST", f"/upload/restore?id={up}", key=None, headers={**session("beta"), "X-Scan": "1"})[0] == 404  # another box
+    assert http("POST", f"/upload/restore?id={up}", key=None, headers={**cookie, "X-Scan": "1"})[0] == 200
+    row = next(r for r in listing(cookie)["rows"] if r["doc"] == doc)
+    assert row["state"] == "read" and "bin" not in row
+    body = http("GET", "/upload", key=None, headers=cookie)[2].decode()
+    assert "Papperskorgen" in body
+
+
+def test_a_box_from_before_the_bin_gets_its_columns():
+    import sqlite3
+    old = os.path.join(store.DATA, "boxes", "fromolden")
+    os.makedirs(old)
+    db = sqlite3.connect(os.path.join(old, "index.sqlite"))
+    db.executescript("""CREATE TABLE uploads(id INTEGER PRIMARY KEY AUTOINCREMENT, sha TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL,
+      mime TEXT NOT NULL, ext TEXT NOT NULL, type TEXT NOT NULL, by TEXT NOT NULL, uploaded_at TEXT NOT NULL,
+      duplicate_of INTEGER, removed_at TEXT, removed_by TEXT, pages INTEGER NOT NULL DEFAULT 1, taken_at TEXT);
+    CREATE TABLE docs(id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id INTEGER NOT NULL, page INTEGER NOT NULL,
+      state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, text_layer TEXT, text TEXT, reader TEXT, read_at TEXT,
+      date TEXT, total REAL, currency TEXT, merchant TEXT, card_last4 TEXT, kind TEXT, fields TEXT,
+      label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT);
+    INSERT INTO uploads(sha,name,bytes,mime,ext,type,by,uploaded_at) VALUES ('ab','a.jpg',1,'image/jpeg','jpg','image','person','2026-01-01T00:00:00Z');
+    INSERT INTO docs(upload_id,page,state) VALUES (1,1,'read');""")
+    db.close()
+    b = store.Box("fromolden")
+    assert b.bin(1, "agent:x", "old") == [1] and b.counts()["in_bin"] == 1 and b.restore(1, "person") == [1]
+    assert b.counts()["read"] == 1

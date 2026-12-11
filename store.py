@@ -20,7 +20,7 @@ import secrets
 import sqlite3
 import subprocess
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 DATA = os.environ.get("DATA_DIR", "/data")
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
@@ -28,12 +28,14 @@ DEFAULT = "main"
 MAX_FILE = int(float(os.environ.get("MAX_FILE_MB", "40")) * 1024 * 1024)
 MAX_BOX = int(float(os.environ.get("MAX_BOX_GB", "20")) * 1024 ** 3)
 MAX_PAGES = 200  # of one PDF
+BIN_DAYS = max(1, int(os.environ.get("BIN_DAYS", "30")))  # how long what an agent removed is kept
 PAGE_PX = 2200   # longest side of a page picture
 TEXT_MAX = 20000
 
 HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
 TEXT_FILES = {"csv": "text/csv", "txt": "text/plain", "sie": "text/plain", "se": "text/plain"}
-STATES = ("queued", "read", "unreadable", "failed", "stored", "removed")
+STATES = ("queued", "read", "unreadable", "failed", "stored", "binned", "removed")
+GONE = "('removed', 'binned')"  # not in the box as far as lists, sums and searches go
 FIELDS = ("date", "total", "currency", "vat", "vat_rates", "merchant", "org_number", "card_last4", "payment_method", "kind",
           "invoice_number", "due_date", "payment_ref", "legible", "note")
 PAYMENTS = ("card", "cash", "swish", "invoice", "other")
@@ -44,21 +46,24 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS uploads(
   id INTEGER PRIMARY KEY AUTOINCREMENT, sha TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL,
   mime TEXT NOT NULL, ext TEXT NOT NULL, type TEXT NOT NULL, by TEXT NOT NULL, uploaded_at TEXT NOT NULL,
-  duplicate_of INTEGER, removed_at TEXT, removed_by TEXT, pages INTEGER NOT NULL DEFAULT 1, taken_at TEXT);
+  duplicate_of INTEGER, removed_at TEXT, removed_by TEXT, pages INTEGER NOT NULL DEFAULT 1, taken_at TEXT,
+  binned_at TEXT, binned_by TEXT, bin_reason TEXT);
 CREATE INDEX IF NOT EXISTS uploads_sha ON uploads(sha);
 CREATE TABLE IF NOT EXISTS docs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id INTEGER NOT NULL, page INTEGER NOT NULL,
   state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
   text_layer TEXT, text TEXT, reader TEXT, read_at TEXT,
   date TEXT, total REAL, currency TEXT, merchant TEXT, card_last4 TEXT, kind TEXT, fields TEXT,
-  label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT);
+  label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT, was TEXT);
 CREATE INDEX IF NOT EXISTS docs_upload ON docs(upload_id);
 CREATE INDEX IF NOT EXISTS docs_state ON docs(state);
 CREATE TABLE IF NOT EXISTS history(
   id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER NOT NULL, at TEXT NOT NULL, by TEXT NOT NULL,
   what TEXT NOT NULL, data TEXT);
 """
-JOIN = ("SELECT d.*, u.name, u.pages, u.uploaded_at, u.by, u.sha, u.bytes, u.mime, u.ext, u.type, u.taken_at "
+LATER = (("uploads", "binned_at"), ("uploads", "binned_by"), ("uploads", "bin_reason"), ("docs", "was"))  # columns a box from before lacks
+JOIN = ("SELECT d.*, u.name, u.pages, u.uploaded_at, u.by, u.sha, u.bytes, u.mime, u.ext, u.type, u.taken_at, "
+        "u.binned_at, u.binned_by, u.bin_reason "
         "FROM docs d JOIN uploads u ON u.id = d.upload_id ")
 
 
@@ -205,6 +210,9 @@ class Box:
         # SQLite's own LIKE only knows that A is a: Ö would not find ö
         self.db.create_function("fold", 1, lambda v: v.casefold() if isinstance(v, str) else v, deterministic=True)
         self.db.executescript(SCHEMA)
+        for table, column in LATER:
+            if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
     # --- small helpers ------------------------------------------------------------------------
     def q(self, sql, args=()):
@@ -261,8 +269,10 @@ class Box:
             mime, ext, typ = kind
             sha = digest.hexdigest()
             with self.lock:
-                first = self.one("SELECT id FROM uploads WHERE sha=? AND removed_at IS NULL AND duplicate_of IS NULL "
+                first = self.one("SELECT id, binned_at FROM uploads WHERE sha=? AND removed_at IS NULL AND duplicate_of IS NULL "
                                  "ORDER BY id LIMIT 1", (sha,))
+                if first and first["binned_at"]:  # sent again while it lay in the bin: someone wants it
+                    self.restore(first["id"], by)
                 if first:  # the same bytes again: said, kept as a fact, the file is not stored twice
                     uid = self.run("INSERT INTO uploads(sha,name,bytes,mime,ext,type,by,uploaded_at,duplicate_of,pages) "
                                    "VALUES (?,?,?,?,?,?,?,?,?,0)", (sha, name, size, mime, ext, typ, by, now(), first["id"]))
@@ -302,13 +312,52 @@ class Box:
                 self.run("UPDATE uploads SET removed_at=?, removed_by=? WHERE id=?", (now(), by, i))
             if u["duplicate_of"] is None:
                 for d in self.q("SELECT id FROM docs WHERE upload_id=?", (upload_id,)):
-                    self.run("UPDATE docs SET state='removed', text=NULL, text_layer=NULL, fields=NULL, date=NULL, "
+                    self.run("UPDATE docs SET state='removed', was=NULL, text=NULL, text_layer=NULL, fields=NULL, date=NULL, "
                              "total=NULL, currency=NULL, merchant=NULL, card_last4=NULL, kind=NULL WHERE id=?", (d["id"],))
                     self.log(d["id"], by, "removed")
                 for path in [self.original(u["sha"], u["ext"])] + [self.page_path(u["sha"], p) for p in range(1, u["pages"] + 1)]:
                     if os.path.exists(path):
                         os.remove(path)
             return True
+
+    def bin(self, upload_id, by, reason):
+        """Set a file aside: out of every list, sum and search, but kept whole, with all that was
+        read from it, for BIN_DAYS. Then it is deleted. Returns its documents, or None. This is
+        what an agent's removal is: the original may be the only copy of a receipt."""
+        with self.lock:
+            u = self.one("SELECT id FROM uploads WHERE id=? AND removed_at IS NULL AND binned_at IS NULL AND duplicate_of IS NULL",
+                         (upload_id,))
+            if not u:
+                return None
+            self.run("UPDATE uploads SET binned_at=?, binned_by=?, bin_reason=? WHERE removed_at IS NULL AND (id=? OR duplicate_of=?)",
+                     (now(), by, reason, upload_id, upload_id))
+            docs = [d["id"] for d in self.q("SELECT id FROM docs WHERE upload_id=? AND state != 'removed'", (upload_id,))]
+            for d in docs:
+                self.run("UPDATE docs SET was=state, state='binned' WHERE id=?", (d,))
+                self.log(d, by, "put in the bin", {"reason": reason})
+            return docs
+
+    def restore(self, upload_id, by):
+        """Take a file out of the bin, as it was. Returns its documents, or None."""
+        with self.lock:
+            u = self.one("SELECT id FROM uploads WHERE id=? AND removed_at IS NULL AND binned_at IS NOT NULL AND duplicate_of IS NULL",
+                         (upload_id,))
+            if not u:
+                return None
+            self.run("UPDATE uploads SET binned_at=NULL, binned_by=NULL, bin_reason=NULL WHERE removed_at IS NULL AND (id=? OR duplicate_of=?)",
+                     (upload_id, upload_id))
+            docs = [d["id"] for d in self.q("SELECT id FROM docs WHERE upload_id=? AND state='binned'", (upload_id,))]
+            for d in docs:
+                self.run("UPDATE docs SET state=COALESCE(was, 'queued'), was=NULL WHERE id=?", (d,))
+                self.log(d, by, "taken out of the bin")
+            return docs
+
+    def sweep(self):
+        """Delete what has lain in the bin for BIN_DAYS. Returns how many files went."""
+        limit = (datetime.now(timezone.utc) - timedelta(days=BIN_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = self.q("SELECT id FROM uploads WHERE binned_at IS NOT NULL AND binned_at <= ? AND removed_at IS NULL "
+                     "AND duplicate_of IS NULL", (limit,))
+        return sum(1 for u in old if self.remove(u["id"], "bin"))
 
     # --- pictures and text made from the original ---------------------------------------------
     def derive(self, doc):
@@ -373,11 +422,16 @@ class Box:
         """Put a reading on a page. The one before it goes to the history."""
         f = normalise(raw)
         with self.lock:
-            old = self.one("SELECT fields, reader, read_at FROM docs WHERE id=?", (doc_id,))
-            if old and old["fields"]:
+            old = self.one("SELECT state, fields, reader, read_at FROM docs WHERE id=?", (doc_id,))
+            if not old or old["state"] == "removed":
+                return "removed", f  # taken back while it was being read: it stays gone
+            if old["fields"]:
                 self.log(doc_id, reader, "reading replaced", {"reader": old["reader"], "read_at": old["read_at"],
                                                               "fields": json.loads(old["fields"])})
             state = "read" if f["legible"] else "unreadable"
+            if old["state"] == "binned":  # read while in the bin: it stays there, and comes back as read
+                self.run("UPDATE docs SET was=? WHERE id=?", (state, doc_id))
+                state = "binned"
             self.run("UPDATE docs SET state=?, error=NULL, reader=?, read_at=?, text=COALESCE(?, text), fields=?, "
                      "date=?, total=?, currency=?, merchant=?, card_last4=?, kind=? WHERE id=?",
                      (state, reader, now(), text[:TEXT_MAX] if text else None, json.dumps(f, ensure_ascii=False),
@@ -391,7 +445,7 @@ class Box:
 
     # --- what an agent asks -------------------------------------------------------------------
     def search(self, a, limit=50, offset=0):
-        where, args = ["d.state != 'removed'"], []
+        where, args = ["d.state = 'binned'" if a.get("state") == "binned" else f"d.state NOT IN {GONE}"], []
 
         def add(sql, *values):
             where.append(sql)
@@ -447,15 +501,16 @@ class Box:
 
     def counts(self):
         states = {r["state"]: r["n"] for r in self.q("SELECT state, COUNT(*) AS n FROM docs GROUP BY state")}
-        up = self.one("SELECT COUNT(*) AS files, SUM(duplicate_of IS NOT NULL) AS dups FROM uploads WHERE removed_at IS NULL")
+        up = self.one("SELECT COUNT(*) AS files, SUM(duplicate_of IS NOT NULL) AS dups FROM uploads "
+                      "WHERE removed_at IS NULL AND binned_at IS NULL")
         span = self.one("SELECT MIN(date) AS a, MAX(date) AS b FROM docs WHERE state='read'")
-        marked = self.one("SELECT COUNT(*) AS n FROM docs WHERE label IS NOT NULL AND state != 'removed'")["n"]
+        marked = self.one(f"SELECT COUNT(*) AS n FROM docs WHERE label IS NOT NULL AND state NOT IN {GONE}")["n"]
         twins = self.one("SELECT COUNT(*) AS n FROM docs d WHERE d.state='read' AND d.date IS NOT NULL AND d.total IS NOT NULL "
                          "AND (SELECT COUNT(*) FROM docs x WHERE x.state='read' AND x.date=d.date AND x.total=d.total AND x.id!=d.id) > 0")["n"]
         blank = self.one("SELECT COUNT(*) AS n FROM docs WHERE state='read' AND total IS NULL")["n"]
         return {"files": up["files"], "same_file_again": up["dups"] or 0, "without_total": blank,
-                "documents": sum(n for s, n in states.items() if s != "removed"),
-                **{s: states.get(s, 0) for s in STATES}, "marked": marked, "possible_duplicates": twins,
+                "documents": sum(n for s, n in states.items() if s not in ("removed", "binned")),
+                **{s: states.get(s, 0) for s in STATES if s != "binned"}, "in_bin": states.get("binned", 0), "marked": marked, "possible_duplicates": twins,
                 "dates": [span["a"], span["b"]] if span["a"] else None, "bytes": self.used()}
 
     def merchants(self, limit=30):
@@ -472,7 +527,7 @@ class Box:
         out = io.StringIO()
         w = csv.writer(out)
         w.writerow(head)
-        for r in self.q(JOIN + "WHERE d.state != 'removed' ORDER BY d.id"):
+        for r in self.q(JOIN + f"WHERE d.state NOT IN {GONE} ORDER BY d.id"):
             f = json.loads(r["fields"] or "{}")
             w.writerow([r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
                         r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",

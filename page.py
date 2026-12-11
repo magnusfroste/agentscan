@@ -14,7 +14,9 @@ TEXT = {
         "title": "Skanna till {box}", "title_main": "Skanna in kvitton", "app": "Skanna",
         "pick": "Välj filer", "shoot": "Fota",
         "search": "Sök i skanningarna", "show": "Visa", "sort": "Sortera",
-        "f_all": "Alla", "f_check": "Att kolla", "f_read": "Lästa", "f_other": "Övriga filer",
+        "f_all": "Alla", "f_check": "Att kolla", "f_read": "Lästa", "f_other": "Övriga filer", "f_bin": "Papperskorgen",
+        "in_bin": "i papperskorgen", "s_binned": "I papperskorgen", "bin_by": "Borttagen av {by}: {reason}",
+        "bin_left": "raderas om {n} dagar", "bin_last": "raderas i dag", "restore": "Återställ", "bin_empty": "Papperskorgen är tom.",
         "o_new": "Nyast först", "o_date": "Kvittodatum", "o_total": "Högst belopp", "o_name": "Namn A–Ö",
         "none": "Inget matchar.", "shown": "visar {n}",
         "tips": "Så blir bilderna bra",
@@ -45,7 +47,9 @@ TEXT = {
         "title": "Scan to {box}", "title_main": "Scan receipts", "app": "Scan",
         "pick": "Choose files", "shoot": "Photograph",
         "search": "Search the scans", "show": "Show", "sort": "Sort",
-        "f_all": "All", "f_check": "To check", "f_read": "Read", "f_other": "Other files",
+        "f_all": "All", "f_check": "To check", "f_read": "Read", "f_other": "Other files", "f_bin": "The bin",
+        "in_bin": "in the bin", "s_binned": "In the bin", "bin_by": "Removed by {by}: {reason}",
+        "bin_left": "deleted in {n} days", "bin_last": "deleted today", "restore": "Restore", "bin_empty": "The bin is empty.",
         "o_new": "Newest first", "o_date": "Receipt date", "o_total": "Highest total", "o_name": "Name A–Z",
         "none": "Nothing matches.", "shown": "showing {n}",
         "tips": "How to take good pictures",
@@ -134,7 +138,7 @@ def upload_page(box, lang):
 <div class="tools" id="tools" hidden>
 <input id="q" type="search" placeholder="{html.escape(t["search"])}" aria-label="{html.escape(t["search"])}" autocomplete="off" enterkeyhint="search">
 <div class="pair">
-<select id="filter" aria-label="{html.escape(t["show"])}">{options(t, "f_", ("all", "check", "read", "other"))}</select>
+<select id="filter" aria-label="{html.escape(t["show"])}">{options(t, "f_", ("all", "check", "read", "other", "bin"))}</select>
 <select id="sort" aria-label="{html.escape(t["sort"])}">{options(t, "o_", ("new", "date", "total", "name"))}</select>
 </div></div>
 <p id="counts"></p>
@@ -181,6 +185,7 @@ h1{font-size:1.15rem;line-height:1.2;margin:.25rem 0 .75rem;font-weight:600}
 #list img,#list .ph{width:3.5rem;height:3.5rem;object-fit:cover;border-radius:.5rem;background:var(--line)}
 #list .name{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
 #list .what{font-weight:600;overflow-wrap:anywhere}
+#list .why{font-size:.85rem;color:var(--warn);overflow-wrap:anywhere}
 #list .facts{font-size:.9rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #list .unreadable .what,#list .duplicate .what{color:var(--warn)}
 #list .failed .what{color:var(--bad)}
@@ -243,12 +248,14 @@ JS = r"""(function () {
   function money(n, cur) { return n.toLocaleString(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? ' ' + cur : ''); }
   function what(r) {
     if (r.state === 'read') return r.merchant || facts(r);
+    if (r.state === 'binned') return r.merchant || (r.total != null || r.date ? facts(r) : T.s_binned);
     if (r.state === 'failed') return T.s_failed;
     return T['s_' + r.state] || r.state;
   }
   function facts(r) { return [r.date, r.total != null ? money(r.total, r.currency).replace(/ /g, '\u00a0') : T.s_nototal].filter(Boolean).join(' · '); }
   function wanted(r) {
     var f = $('filter').value;
+    if (r.state === 'binned' || f === 'bin') return r.state === 'binned' && f === 'bin';  // the bin is its own list
     if (f === 'check') return r.state === 'unreadable' || r.state === 'failed' || r.state === 'duplicate' || (r.state === 'read' && r.total == null);
     if (f === 'read') return r.state === 'read';
     if (f === 'other') return r.state === 'stored';
@@ -268,18 +275,20 @@ JS = r"""(function () {
     last = data;
     var c = data.counts, rows = order(data.rows.filter(wanted));
     var narrowed = $('q').value.trim() || $('filter').value !== 'all';
-    $('tools').hidden = !c.files;
-    $('counts').textContent = c.files ? [c.files + ' ' + T.files, c.read ? c.read + ' ' + T.read : null,
+    $('tools').hidden = !(c.files || c.in_bin);
+    $('counts').textContent = c.files || c.in_bin ? [c.files + ' ' + T.files, c.read ? c.read + ' ' + T.read : null,
       c.unreadable ? c.unreadable + ' ' + T.unreadable : null, c.queued ? c.queued + ' ' + T.queued : null,
-      c.stored ? c.stored + ' ' + T.stored : null, narrowed ? fill(T.shown, { n: rows.length }) : null].filter(Boolean).join(' · ') : '';
+      c.stored ? c.stored + ' ' + T.stored : null, c.in_bin ? c.in_bin + ' ' + T.in_bin : null, narrowed ? fill(T.shown, { n: rows.length }) : null].filter(Boolean).join(' · ') : '';
     var list = $('list'); list.textContent = '';
-    if (!rows.length) list.appendChild(el('li', 'empty', c.files ? T.none : T.empty));
+    if (!rows.length) list.appendChild(el('li', 'empty', $('filter').value === 'bin' ? T.bin_empty : c.files || c.in_bin ? T.none : T.empty));
     rows.forEach(function (r) {
       var li = el('li', r.state), pic;
       if (r.doc && r.picture) { pic = el('img'); pic.alt = ''; pic.loading = 'lazy'; pic.src = '/upload/thumb/' + r.doc; } else pic = el('div', 'ph');
       var mid = el('div');
       mid.appendChild(el('div', 'what', what(r)));
-      if (r.state === 'read' && r.merchant) mid.appendChild(el('div', 'facts', facts(r)));
+      if ((r.state === 'read' || (r.bin && r.bin.was === 'read')) && r.merchant) mid.appendChild(el('div', 'facts', facts(r)));
+      if (r.bin) mid.appendChild(el('div', 'why', fill(T.bin_by, { by: String(r.bin.by || '').replace(/^agent:/, ''), reason: r.bin.reason || '' })
+        + ' · ' + (r.bin.days_left ? fill(T.bin_left, { n: r.bin.days_left }) : T.bin_last)));
       mid.appendChild(el('div', 'name', r.name + (r.pages > 1 ? ' · ' + T.s_page + ' ' + r.page + '/' + r.pages : '')));
       li.appendChild(pic); li.appendChild(mid);
       if (r.doc) {
@@ -287,7 +296,15 @@ JS = r"""(function () {
         li.addEventListener('click', function () { show(r.doc); });
         li.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); show(r.doc); } });
       }
-      if (r.mine && (r.page === 1 || !r.doc)) {
+      if (r.bin && r.page === 1) {
+        var back = el('button', null, T.restore); back.type = 'button';
+        back.addEventListener('click', function (e) {
+          e.stopPropagation();
+          fetch('/upload/restore?id=' + r.upload, { method: 'POST', headers: HEAD, credentials: 'same-origin' }).then(refresh);
+        });
+        li.appendChild(back);
+      } else if (r.bin) li.appendChild(el('span'));
+      else if (r.mine && (r.page === 1 || !r.doc)) {
         var b = el('button', null, T.remove); b.type = 'button';
         b.addEventListener('click', function (e) {
           e.stopPropagation();

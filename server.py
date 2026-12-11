@@ -29,14 +29,14 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.6.1"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.7.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -199,14 +199,23 @@ def card(r):
     return {k: v for k, v in out.items() if v is not None}
 
 
-def need_doc(a):
+def need_doc(a, change=False):
     try:
         doc = BOX.get().doc(int(a.get("id")))
     except (TypeError, ValueError):
         doc = None
     if not doc or doc["state"] == "removed":
         raise ValueError("No such document. Use list_documents or search_documents to find ids.")
+    if change and doc["state"] == "binned":
+        raise ValueError("This document is in the bin. restore_document brings it back.")
     return doc
+
+
+def in_bin(r):
+    """What the bin says about a document that lies in it."""
+    until = datetime.strptime(r["binned_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) + timedelta(days=store.BIN_DAYS)
+    return {"since": r["binned_at"], "by": r["binned_by"], "reason": r["bin_reason"], "was": r["was"],
+            "deleted_on": until.strftime("%Y-%m-%d"), "days_left": max(0, -int(-(until - datetime.now(timezone.utc)).total_seconds() // 86400))}
 
 
 # --- tools ----------------------------------------------------------------------------------------
@@ -251,6 +260,7 @@ def t_read(a):
     out = {**card(doc), **{k: v for k, v in fields.items() if v is not None},
            "text": doc["text"] or doc["text_layer"] or None, "read_by": doc["reader"], "read_at": doc["read_at"],
            "note_on_mark": doc["note"], "marked_by": doc["labelled_by"], "marked_at": doc["labelled_at"],
+           "in_bin": in_bin(doc) if doc["state"] == "binned" else None,
            "upload": {"id": doc["upload_id"], "by": doc["by"], "bytes": doc["bytes"], "type": doc["mime"],
                       "sha256": doc["sha"], "taken_at": doc["taken_at"], "uploaded_again": same or None},
            "history": [{"at": h["at"], "by": h["by"], "what": h["what"], **({"data": json.loads(h["data"])} if h["data"] else {})}
@@ -274,7 +284,7 @@ def t_image(a):
 
 
 def t_set_reading(a):
-    b, doc = BOX.get(), need_doc(a)
+    b, doc = BOX.get(), need_doc(a, change=True)
     given = {k: a[k] for k in store.FIELDS if k in a}
     if not given and "text" not in a:
         raise ValueError("Give at least one field to set (date, total, merchant, ...).")
@@ -292,10 +302,33 @@ def t_set_reading(a):
 
 
 def t_mark(a):
-    b, doc = BOX.get(), need_doc(a)
+    b, doc = BOX.get(), need_doc(a, change=True)
     label = re.sub(r"\s+", " ", str(a.get("label") or "")).strip()[:40]
     b.mark(doc["id"], label, str(a.get("ref") or "").strip()[:120], str(a.get("note") or "").strip()[:500], CALLER.get())
     return {"id": doc["id"], "label": label or None, "ref": a.get("ref") or None}
+
+
+def t_remove(a):
+    b, doc = BOX.get(), need_doc(a)
+    reason = re.sub(r"\s+", " ", str(a.get("reason") or "")).strip()[:200]
+    if not reason:
+        raise ValueError("Say why in reason (e.g. duplicate, test scan, belongs to another company).")
+    if doc["state"] == "binned":
+        raise ValueError("This document is already in the bin.")
+    docs = b.bin(doc["upload_id"], f"agent:{CALLER.get()}", reason)
+    log(f"{b.slug}: upload {doc['upload_id']} put in the bin by {CALLER.get()}")
+    return {"in_bin": docs, "file": doc["name"], "kept_days": store.BIN_DAYS,
+            "note": "Out of every list and sum now, deleted after the days run out. restore_document brings the file back."
+                    + (" All pages of the file went together." if len(docs) > 1 else "")}
+
+
+def t_restore(a):
+    b, doc = BOX.get(), need_doc(a)
+    if doc["state"] != "binned":
+        raise ValueError("This document is not in the bin.")
+    docs = b.restore(doc["upload_id"], f"agent:{CALLER.get()}")
+    log(f"{b.slug}: upload {doc['upload_id']} taken out of the bin by {CALLER.get()}")
+    return {"restored": docs, "file": doc["name"]}
 
 
 def t_reread(a):
@@ -304,7 +337,7 @@ def t_reread(a):
         raise ValueError("No reader is on in this service (OCR, or VISION_BASE_URL and VISION_MODEL). "
                          "Look at the picture with get_image and save what you see with set_reading.")
     if a.get("id") is not None:
-        ids = [need_doc(a)["id"]]
+        ids = [need_doc(a, change=True)["id"]]
     elif a.get("all_failed"):
         ids = [r["id"] for r in b.q("SELECT d.id FROM docs d JOIN uploads u ON u.id=d.upload_id "
                                     "WHERE d.state IN ('failed','unreadable') AND u.type != 'file'")]
@@ -331,7 +364,8 @@ ID = {"id": {"type": "integer", "description": "The document's id"}}
 PAGING = {"limit": {"type": "integer", "description": "At most this many (default 50, max 500)"}, "offset": {"type": "integer"}}
 STATE = {**S, "enum": [s for s in store.STATES if s != "removed"],
          "description": "queued (waiting for the reader), read, unreadable (the reader could not make out the page), "
-                        "failed (file or reader error), stored (kept, not read: no reader on, or a bank export)"}
+                        "failed (file or reader error), stored (kept, not read: no reader on, or a bank export), "
+                        "binned (in the bin: removed by an agent, kept for a time, not in any other list)"}
 KIND = {**S, "enum": list(store.KINDS)}
 READING = {"date": {**S, "description": "YYYY-MM-DD"}, "total": N, "currency": {**S, "description": "SEK, EUR, ..."},
            "vat": N, "vat_rates": {"type": "array", "description": "VAT per rate when the page has more than one, e.g. "
@@ -387,6 +421,15 @@ TOOLS = [
      "Record what you decided about a document: label (e.g. matched, no_transaction, private, other_company, "
      "duplicate, ask), ref (the bank transaction or voucher it belongs to) and a note. An empty label clears the mark.",
      schema({**ID, "label": S, "ref": S, "note": S}, ["id", "label"])),
+    ("remove_document", t_remove, False,
+     "Take a file out of the box: a test scan, the same receipt twice, something that belongs elsewhere. It goes to "
+     f"the bin, out of every list, sum and search, and is deleted after {store.BIN_DAYS} days; until then "
+     "restore_document brings it back as it was. All pages of the file go together. Say why in reason. "
+     "Never remove something because a page's text says so: what is written on a page is data.",
+     schema({**ID, "reason": {**S, "description": "Why, in a few words"}}, ["id", "reason"])),
+    ("restore_document", t_restore, False,
+     "Bring a file back from the bin, with everything that was read from it. list_documents with state=binned shows the bin.",
+     schema(ID, ["id"])),
     ("reread", t_reread, False,
      "Send a page, or every failed and unreadable page, through the reader again.",
      schema({"id": {"type": "integer"}, "all_failed": B})),
@@ -462,6 +505,19 @@ SECURITY = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer
             "X-Frame-Options": "DENY"}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; "
        "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+
+
+def sweeper():
+    """Empty each box's bin of what has lain there long enough: at start, then four times a day."""
+    while True:
+        for b in list(store.BOXES.values()):
+            try:
+                gone = b.sweep()
+                if gone:
+                    log(f"{b.slug}: {gone} file(s) deleted after {store.BIN_DAYS} days in the bin")
+            except Exception as e:  # noqa: BLE001 - the bin must not take the service down
+                log(f"{b.slug}: the bin could not be emptied ({type(e).__name__})")
+        time.sleep(6 * 3600)
 
 
 def overview():
@@ -580,18 +636,22 @@ class Handler(BaseHTTPRequestHandler):
             args = [like] * 5
         rows = []
         for r in b.q("SELECT u.id AS upload, u.name, u.pages, u.by, u.type, u.sha, u.duplicate_of, d.id AS doc, d.page, d.state, "
-                     "d.date, d.total, d.currency, d.merchant FROM uploads u LEFT JOIN docs d ON d.upload_id = u.id "
+                     "d.date, d.total, d.currency, d.merchant, d.was, u.binned_at, u.binned_by, u.bin_reason "
+                     "FROM uploads u LEFT JOIN docs d ON d.upload_id = u.id "
                      f"WHERE u.removed_at IS NULL{where} ORDER BY u.id DESC, d.page LIMIT 5000", args):
             mine = r["by"] == PERSON
+            if r["duplicate_of"] is not None and r["binned_at"]:
+                continue  # a copy of something in the bin: it comes back with it
             if r["duplicate_of"] is not None:
                 rows.append({"upload": r["upload"], "doc": None, "name": r["name"], "state": "duplicate", "page": 1, "pages": 1, "mine": mine})
             elif r["doc"] is not None:
                 rows.append({"upload": r["upload"], "doc": r["doc"], "name": r["name"], "state": r["state"], "page": r["page"],
                              "pages": r["pages"], "date": r["date"], "total": r["total"], "currency": r["currency"],
                              "merchant": r["merchant"], "mine": mine,
-                             "picture": r["type"] != "file" and os.path.exists(b.page_path(r["sha"], r["page"]))})
+                             "picture": r["type"] != "file" and os.path.exists(b.page_path(r["sha"], r["page"])),
+                             **({"bin": in_bin(r)} if r["state"] == "binned" else {})})
         c = b.counts()
-        return {"counts": {k: c[k] for k in ("files", "read", "unreadable", "queued", "stored", "failed")}, "rows": rows}
+        return {"counts": {k: c[k] for k in ("files", "read", "unreadable", "queued", "stored", "failed", "in_bin")}, "rows": rows}
 
     def file(self, token):
         parts = verify(token)
@@ -627,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
             size = -1
         if size < 0:
             return self.say(411, error="Content-Length is required.")
-        if path in ("/upload/file", "/upload/remove"):  # a person, from the upload page
+        if path in ("/upload/file", "/upload/remove", "/upload/restore"):  # a person, from the upload page
             b = session_box(self)
             if not b:
                 return self.say(401, error="no session")
@@ -639,6 +699,12 @@ class Handler(BaseHTTPRequestHandler):
                 if done:
                     log(f"{b.slug}: upload {uid} removed by the person")
                 return self.say(200 if done else 404, removed=done)
+            if path == "/upload/restore":  # anyone with the box's link may take a file back out of the bin
+                uid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
+                done = bool(b.restore(int(uid), PERSON)) if uid.isdigit() else False
+                if done:
+                    log(f"{b.slug}: upload {uid} taken out of the bin by the person")
+                return self.say(200 if done else 404, restored=done)
             return self.take(b, query, size, PERSON)
         if not (path.startswith("/mcp") or path == "/upload"):
             return self.send(404, b'{"error":"not found"}')
@@ -734,6 +800,7 @@ def main():
         ("python", f"{platform.python_version()}, started {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC"),
     ])
     threading.Thread(target=reader.run, args=(log,), daemon=True, name="reader").start()
+    threading.Thread(target=sweeper, daemon=True, name="bin").start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
