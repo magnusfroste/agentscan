@@ -36,7 +36,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.3.1"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.4.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -529,7 +529,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/upload":
                 return self.html(200, page.upload_page(b.slug, self.lang()))
             if path == "/upload/list":
-                return self.send(200, json.dumps(self.listing(b), ensure_ascii=False).encode())
+                q = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("q") or [""])[0].strip()[:100]
+                return self.send(200, json.dumps(self.listing(b, q), ensure_ascii=False).encode())
             if path.startswith("/upload/doc/"):
                 doc = b.doc(int(path[12:])) if path[12:].isdigit() else None
                 if not doc or doc["state"] == "removed":
@@ -556,18 +557,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(405, b"", extra={"Allow": "POST"})
         return self.send(404, b'{"error":"not found"}')
 
-    def listing(self, b):
+    def listing(self, b, q=""):
+        """Everything in the box, newest upload first; with q, only what has those words in its
+        text, its merchant, its file name or its date."""
+        where, args = "", []
+        if q:
+            like = "%" + q.casefold().replace("\\", r"\\").replace("%", r"\%").replace("_", r"\_") + "%"
+            where = (r" AND (fold(u.name) LIKE ? ESCAPE '\' OR fold(d.merchant) LIKE ? ESCAPE '\' "
+                     r"OR fold(d.text) LIKE ? ESCAPE '\' OR fold(d.text_layer) LIKE ? ESCAPE '\' OR d.date LIKE ? ESCAPE '\')")
+            args = [like] * 5
         rows = []
-        for u in b.q("SELECT * FROM uploads WHERE removed_at IS NULL ORDER BY id DESC LIMIT 300"):
-            mine = u["by"] == PERSON
-            if u["duplicate_of"] is not None:
-                rows.append({"upload": u["id"], "doc": None, "name": u["name"], "state": "duplicate", "page": 1, "pages": 1, "mine": mine})
-                continue
-            for d in b.q("SELECT * FROM docs WHERE upload_id=? ORDER BY page", (u["id"],)):
-                rows.append({"upload": u["id"], "doc": d["id"], "name": u["name"], "state": d["state"], "page": d["page"],
-                             "pages": u["pages"], "date": d["date"], "total": d["total"], "currency": d["currency"],
-                             "merchant": d["merchant"], "mine": mine,
-                             "picture": u["type"] != "file" and os.path.exists(b.page_path(u["sha"], d["page"]))})
+        for r in b.q("SELECT u.id AS upload, u.name, u.pages, u.by, u.type, u.sha, u.duplicate_of, d.id AS doc, d.page, d.state, "
+                     "d.date, d.total, d.currency, d.merchant FROM uploads u LEFT JOIN docs d ON d.upload_id = u.id "
+                     f"WHERE u.removed_at IS NULL{where} ORDER BY u.id DESC, d.page LIMIT 5000", args):
+            mine = r["by"] == PERSON
+            if r["duplicate_of"] is not None:
+                rows.append({"upload": r["upload"], "doc": None, "name": r["name"], "state": "duplicate", "page": 1, "pages": 1, "mine": mine})
+            elif r["doc"] is not None:
+                rows.append({"upload": r["upload"], "doc": r["doc"], "name": r["name"], "state": r["state"], "page": r["page"],
+                             "pages": r["pages"], "date": r["date"], "total": r["total"], "currency": r["currency"],
+                             "merchant": r["merchant"], "mine": mine,
+                             "picture": r["type"] != "file" and os.path.exists(b.page_path(r["sha"], r["page"]))})
         c = b.counts()
         return {"counts": {k: c[k] for k in ("files", "read", "unreadable", "queued", "stored", "failed")}, "rows": rows}
 
