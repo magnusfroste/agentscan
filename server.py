@@ -7,8 +7,8 @@ agent searches and reads the pile over MCP instead of getting 500 pictures throu
 
 Config (env):
   MCP_KEYS         name:key[:box],...  one key per agent; the key decides which box it reaches
-  OPERATOR_TOKEN   the operator's secret (32+ characters): /health/<token> lists every box with its
-                   upload link. Without it people cannot upload; agents still can (POST /upload)
+  OPERATOR_TOKEN   the operator's secret (32+ characters): GET /health/boxes with it as Bearer lists every
+                   box with its upload link. Without it people cannot upload; agents still can (POST /upload)
   LINK_SECRET      signs sessions and file links; without it they stop working at a restart
   PUBLIC_URL       https://<your domain>, for the links handed out
   OCR              on (default) | off: the built-in reader, on this machine
@@ -29,6 +29,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,7 +38,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.9.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.9.1"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -108,14 +109,15 @@ def load_keys():
         slug = parts[2].strip().lower() if len(parts) > 2 else store.DEFAULT
         if not name:
             continue
+        shown = name if len(name) < 24 else name[:2] + "…"  # a key written where the name goes must not reach the log
         if len(parts) > 3 or not store.SLUG.fullmatch(slug):
-            log(f"key for {name!r} ignored: what follows the key is not a box name (name:key:box, a-z, 0-9 and -)")
+            log(f"key for {shown!r} ignored: what follows the key is not a box name (name:key:box, a-z, 0-9 and -)")
         elif len(key) < 32:
-            log(f"key for {name!r} ignored: shorter than 32 characters")
+            log(f"key for {shown!r} ignored: shorter than 32 characters")
         elif key in twice or keys.get(key, (name, slug))[1] != slug:
             keys.pop(key, None)
             twice.add(key)
-            log(f"key for {name!r} ignored: the same key is bound to two boxes; a key reaches exactly one")
+            log(f"key for {shown!r} ignored: the same key is bound to two boxes; a key reaches exactly one")
         else:
             keys[key] = (name, slug)
     return keys
@@ -231,7 +233,7 @@ def card(r):
 def need_doc(a, change=False):
     try:
         doc = BOX.get().doc(int(a.get("id")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         doc = None
     if not doc or doc["state"] == "removed":
         raise ValueError("No such document. Use list_documents or search_documents to find ids.")
@@ -557,9 +559,7 @@ def handle(msg):
         if not fn or not isinstance(args, dict):
             return err(mid, -32602, f"Unknown tool: {name}")
         who_ = f"{CALLER.get()}@{BOX.get().slug}"
-        # a transcription is long, and what is written on a receipt is not for the log
-        shown = {k: v for k, v in args.items() if not (k == "text" and name == "set_reading") and k != "comment"}
-        log(f"{who_}: {name} {clean(json.dumps(shown, ensure_ascii=False), 200)}")
+        log(f"{who_}: {name} {clean(json.dumps(for_log(args), ensure_ascii=False), 200)}")
         try:
             result = fn(args)
             if "_content" in result:
@@ -569,7 +569,8 @@ def handle(msg):
         except (ValueError, KeyError, TypeError) as e:
             return ok(mid, {"content": [{"type": "text", "text": str(e)}], "isError": True})
         except Exception as e:  # a bug must still answer
-            log(f"{who_}: {name} failed: {type(e).__name__}: {e}")
+            at = traceback.extract_tb(e.__traceback__)[-1]  # where, not what: the message may quote what the box holds
+            log(f"{who_}: {name} failed: {type(e).__name__} at {os.path.basename(at.filename)}:{at.lineno}")
             return ok(mid, {"content": [{"type": "text", "text": f"Internal error in {name} ({type(e).__name__}). "
                                                                   "Tell the user; do not guess the answer."}], "isError": True})
     return err(mid, -32601, f"Unknown method: {method}")
@@ -577,10 +578,43 @@ def handle(msg):
 
 # --- http -----------------------------------------------------------------------------------------
 
+# Every answer carries these. What is not a page gets a policy that lets it do nothing if a browser
+# should ever show it as one; with https in PUBLIC_URL the browser is told never to come back in clear.
 SECURITY = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY"}
+            "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+            **({"Strict-Transport-Security": "max-age=31536000"} if PUBLIC_URL.startswith("https://") else {})}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; "
        "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+
+
+def in_clear(handler):
+    """True when the service is meant to be reached over https and the proxy in front says this
+    request came over plain http. A request with no word from a proxy (the health check, inside
+    the machine) is let through."""
+    if not PUBLIC_URL.startswith("https://"):
+        return False
+    h = handler.headers
+    return (h.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "http" or '"scheme":"http"' in (h.get("CF-Visitor") or "")
+
+
+def num(text):
+    """An id out of an address, or None. Plain digits only: int() takes more than it should."""
+    text = str(text or "")
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 12 else None
+
+
+# What a call's arguments may say in the log: numbers, yes and no, and these. A merchant, a search,
+# a note or a reason is what the box holds, and the log is not the box.
+PLAIN_ARGS = {"state", "kind", "date", "date_from", "date_to"}
+
+
+def for_log(args):
+    return {k: v if isinstance(v, (int, float, bool)) or (k in PLAIN_ARGS and isinstance(v, str)) else "…" for k, v in args.items()}
+
+
+def kind_for_log(name):
+    ext = os.path.splitext(str(name or ""))[1].lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,5}", ext) else "no ending"
 
 
 def sweeper():
@@ -607,8 +641,26 @@ def overview():
 class Handler(BaseHTTPRequestHandler):
     server_version, sys_version, timeout = "agentscan", "", 180
 
+    error_content_type, error_message_format = "application/json", '{"error":"%(message)s"}'
+
     def log_message(self, *_):
         pass
+
+    def clear_refused(self):
+        """Over plain http nothing is answered. A page is sent on to https; a call is refused, so
+        that a client set up without the s shows at once instead of sending its key in clear each
+        time."""
+        if not in_clear(self):
+            return False
+        secret = self.command != "GET" or self.path.startswith(("/f/", "/u/", "/health/"))
+        if secret:
+            log(f"plain http: {self.command} {clean(self.path.partition('?')[0].split('/')[1], 8)} from {client_ip(self)}; "
+                "what it carried went in clear")
+        if self.command == "GET":
+            self.send(308, b"", extra={"Location": PUBLIC_URL + self.path})
+        else:
+            self.send(403, b'{"error":"Use https. The key was sent in clear and may have been read on the way: ask for a new one."}')
+        return True
 
     def send(self, code, body=b"", ctype="application/json", extra=None):
         self.send_response(code)
@@ -634,6 +686,8 @@ class Handler(BaseHTTPRequestHandler):
     # --- GET ----------------------------------------------------------------------------------
     def do_GET(self):
         path = self.path.partition("?")[0]
+        if self.clear_refused():
+            return
         if path == "/health":
             return self.send(200, b'{"ok":true}')
         if path == "/":  # someone typed the address: say where the door is, not what is behind it
@@ -643,11 +697,15 @@ class Handler(BaseHTTPRequestHandler):
             keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "no-cache"
             body, kind = (page.JS, "text/javascript") if path.endswith(".js") else (page.CSS, "text/css")
             return self.send(200, body, kind + "; charset=utf-8", {"Cache-Control": keep})
-        if path.startswith("/static/icon-") and path[13:-4].isdigit() and path.endswith(".png") and int(path[13:-4]) in page.ICON_SIZES:
+        if path.startswith("/static/icon-") and path.endswith(".png") and num(path[13:-4]) in page.ICON_SIZES:
             keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "public, max-age=3600"
-            return self.send(200, page.icon(int(path[13:-4])), "image/png", {"Cache-Control": keep})
-        if path.startswith("/health/"):  # the operator's view: every box and its upload link
-            if not (OPERATOR and hmac.compare_digest(path[8:].encode(), OPERATOR.encode())):
+            return self.send(200, page.icon(num(path[13:-4])), "image/png", {"Cache-Control": keep})
+        if path.startswith("/health/"):
+            # The operator's view: every box and its upload link. The token goes in a header, never
+            # in the address, where a proxy's log and a browser's history would keep it.
+            given = self.headers.get("Authorization") or ""
+            token = given[7:].strip() if given.lower().startswith("bearer ") else ""
+            if not (path == "/health/boxes" and OPERATOR and hmac.compare_digest(token.encode(), OPERATOR.encode())):
                 return self.send(429 if refused(self, "operator token on /health") else 404, b'{"error":"not found"}')
             return self.send(200, json.dumps(overview(), ensure_ascii=False).encode())
         if path.startswith("/u/"):  # a person's link: trade the code for a session, keep it out of the address bar
@@ -673,6 +731,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/upload/app.webmanifest":  # the home-screen app starts at the person's own link
                 return self.send(200, page.manifest(b.slug, self.lang(), f"/u/{upload_code(b.slug)}"), "application/manifest+json")
             if path == "/upload/archive":  # the person's own copy of a year, for where the accounts are kept
+                if (self.headers.get("Sec-Fetch-Site") or "same-origin") == "cross-site":  # a link on another site
+                    return self.say(403, error="not from the upload page")
                 ask = urllib.parse.parse_qs(self.path.partition("?")[2])
                 try:
                     first, last = period(*((ask.get(k) or [None])[0] for k in ("year", "from", "to")))
@@ -683,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
                 q = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("q") or [""])[0].strip()[:100]
                 return self.send(200, json.dumps(self.listing(b, q), ensure_ascii=False).encode())
             if path.startswith("/upload/doc/"):
-                doc = b.doc(int(path[12:])) if path[12:].isdigit() else None
+                doc = b.doc(num(path[12:])) if num(path[12:]) is not None else None
                 if not doc or doc["state"] == "removed":
                     return self.say(404, error="not found")
                 f = json.loads(doc["fields"] or "{}")
@@ -695,11 +755,11 @@ class Handler(BaseHTTPRequestHandler):
                                 text=doc["text"] or doc["text_layer"] or "", read_by=doc["reader"],
                                 comment=doc["comment"], comment_by=doc["comment_by"])
             if path.startswith("/upload/picture/"):
-                doc = b.doc(int(path[16:])) if path[16:].isdigit() else None
+                doc = b.doc(num(path[16:])) if num(path[16:]) is not None else None
                 data = b.picture(doc, 1600) if doc and doc["state"] != "removed" and doc["type"] != "file" else None
                 return self.send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=600"}) if data else self.send(404)
             if path.startswith("/upload/thumb/"):
-                doc = b.doc(int(path[14:])) if path[14:].isdigit() else None
+                doc = b.doc(num(path[14:])) if num(path[14:]) is not None else None
                 data = b.picture(doc, 240) if doc and doc["state"] != "removed" and doc["type"] != "file" else None
                 return self.send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=3600"}) if data else self.send(404)
             return self.send(404, b'{"error":"not found"}')
@@ -792,10 +852,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- POST ---------------------------------------------------------------------------------
     def do_DELETE(self):
-        return self.send(405, b"", extra={"Allow": "POST"})
+        return self.send(405, b"", extra={"Allow": "GET, POST"})
+
+    do_PUT = do_PATCH = do_OPTIONS = do_HEAD = do_DELETE
 
     def do_POST(self):
         path, _, query = self.path.partition("?")
+        if self.clear_refused():
+            return
         try:
             size = int(self.headers.get("Content-Length") or -1)
         except ValueError:
@@ -810,7 +874,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.say(403, error="not from the upload page")
             if path == "/upload/remove":
                 uid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
-                done = b.remove(int(uid), PERSON, only_by=PERSON) if uid.isdigit() else False
+                done = b.remove(num(uid), PERSON, only_by=PERSON) if num(uid) is not None else False
                 if done:
                     log(f"{b.slug}: upload {uid} removed by the person")
                 return self.say(200 if done else 404, removed=done)
@@ -818,7 +882,7 @@ class Handler(BaseHTTPRequestHandler):
                 did = (urllib.parse.parse_qs(query).get("id") or [""])[0]
                 if size > 4 * store.COMMENT_MAX:
                     return self.say(413, error="too long")
-                doc = b.doc(int(did)) if did.isdigit() else None
+                doc = b.doc(num(did)) if num(did) is not None else None
                 if not doc or doc["state"] in ("removed", "binned"):
                     return self.say(404, error="not found")
                 text = b.comment(doc["id"], self.rfile.read(size).decode("utf-8", "replace"), PERSON)
@@ -826,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.say(200, comment=text)
             if path == "/upload/restore":  # anyone with the box's link may take a file back out of the bin
                 uid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
-                done = bool(b.restore(int(uid), PERSON)) if uid.isdigit() else False
+                done = bool(b.restore(num(uid), PERSON)) if num(uid) is not None else False
                 if done:
                     log(f"{b.slug}: upload {uid} taken out of the bin by the person")
                 return self.say(200 if done else 404, restored=done)
@@ -875,9 +939,9 @@ class Handler(BaseHTTPRequestHandler):
             out = b.add(name, self.rfile.read, size, by)
         except store.Refused as e:
             self.close_connection = True
-            log(f"{b.slug}: upload refused ({clean(name, 60)!r}, {size} bytes, by {by}): {e}")
+            log(f"{b.slug}: upload refused ({kind_for_log(name)}, {size} bytes, by {by}): {e}")
             return self.say(507 if e.code == "full" else 415, code=e.code, error=str(e))
-        log(f"{b.slug}: upload {out['upload']} {clean(name, 60)!r}, {size} bytes, by {by}"
+        log(f"{b.slug}: upload {out['upload']} ({kind_for_log(name)}), {size} bytes, by {by}"
             + (f", same file as upload {out['duplicate_of']}" if out["duplicate_of"] else f", {len(out['documents'])} page(s)"))
         reader.wake.set()
         return self.say(200, **out)
@@ -905,7 +969,7 @@ def main():
         log(f"{store.DATA} not found -- is the data folder mounted?")
         sys.exit(1)
     if OPERATOR and len(OPERATOR) < 32:
-        log("OPERATOR_TOKEN shorter than 32 characters: the upload page and /health/<token> are off")
+        log("OPERATOR_TOKEN shorter than 32 characters: the upload page and /health/boxes are off")
         OPERATOR = ""
     if not os.environ.get("LINK_SECRET"):
         log("LINK_SECRET not set: sessions and file links stop working at every restart")
@@ -917,7 +981,7 @@ def main():
     banner(f"agentscan {SERVER_VERSION}", "People scan in, agents read over MCP", [
         ("mcp", f"POST :{port}/mcp, {len(TOOLS)} tools"),
         ("public", PUBLIC_URL or "(PUBLIC_URL not set: links are relative)"),
-        ("people", "upload page on: each box's link is at /health/<OPERATOR_TOKEN>" if OPERATOR
+        ("people", "upload page on: each box's link is at /health/boxes (Authorization: Bearer <OPERATOR_TOKEN>)" if OPERATOR
                    else "upload page off (OPERATOR_TOKEN not set); agents can still POST /upload"),
         ("reader", reader.describe()),
         ("limits", f"{store.MAX_FILE // (1024 * 1024)} MB a file, {store.MAX_BOX / 1024 ** 3:g} GB a box"),

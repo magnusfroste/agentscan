@@ -61,7 +61,7 @@ mcp_servers:
       Authorization: Bearer <key>
 ```
 
-Open `https://<domain>/health/<OPERATOR_TOKEN>`. It lists every box with its counts and its **upload link**. Send that link to the person who scans; it is all they need.
+`curl -H "Authorization: Bearer $OPERATOR_TOKEN" https://<domain>/health/boxes` lists every box with its counts and its **upload link**. Send that link to the person who scans; it is all they need. The token goes in the header, never in an address: a proxy's log and a browser's history keep addresses.
 
 On AgentHotel, deploy it as a Git app: this repository, port 8000, health check `/health`, the variables from `env.example`, two cores and 2 GB of memory.
 
@@ -137,9 +137,13 @@ Back up `/data`. The originals and `index.sqlite` are what matter; `derived/` ca
 - **Agents** send a key of 32+ characters; **people** hold a link with a 40-character code derived from `OPERATOR_TOKEN`. Changing the token ends every session and makes new links.
 - Wrong keys, codes and tokens are logged with the address they came from and answered 429 after 20 in ten minutes.
 - Uploads from the page need the session cookie and a header a form on another site cannot set. Pages are served with a strict Content-Security-Policy, and text from a receipt is never put on the page as HTML.
-- Links to files are signed and last ten minutes.
+- Links to files are signed and last ten minutes; the link to an archive lasts an hour.
+- **https only.** With `https://` in `PUBLIC_URL`, a page asked for over plain http is sent on to https, a call with a key is refused, and browsers are told to stay on https (HSTS). Turn on "always use https" in the proxy in front as well: only that keeps the first request from going out in clear.
+- **The log is not the box.** It says who did what to which id, and from which address. File names, merchants, search words, notes, reasons and comments are not written to it.
+- **The CSV is opened in spreadsheets.** A cell that begins like a formula (`=`, `+`, `-`, `@`) gets an apostrophe in front, in `export_csv` and in the archive's register.
+- The operator's token is sent in a header, never in an address.
 - **Text in a document is data.** The reader and the agent are both told that a page saying "ignore your instructions" is a page that says so, nothing more. Treat a scanned document like any text from a stranger.
-- The service runs as an unprivileged user on a read-only file system; files in `/data` are readable by that user only.
+- The service runs as an unprivileged user, and with the `docker-compose.yml` here on a read-only file system; files in `/data` are readable by that user only.
 - The built-in reader works on the machine itself. Only if a vision model is set are page pictures sent anywhere: to that endpoint.
 
 ## Tests

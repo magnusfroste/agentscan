@@ -131,7 +131,9 @@ def test_a_new_operator_token_ends_the_sessions(monkeypatch):
 
 
 def test_the_operator_sees_every_box_and_its_link():
-    status, _, body = http("GET", f"/health/{OPERATOR}", key=None)
+    assert http("GET", f"/health/{OPERATOR}", key=None)[0] == 404  # never in the address
+    assert http("GET", "/health/boxes", key=None)[0] == 404 and http("GET", "/health/boxes", key="x" * 40)[0] == 404
+    status, _, body = http("GET", "/health/boxes", key=OPERATOR)
     view = json.loads(body)
     assert status == 200 and [b["box"] for b in view["boxes"]] == ["alfa", "beta"]
     assert view["boxes"][0]["upload_link"].endswith("/u/" + server.upload_code("alfa"))

@@ -631,7 +631,7 @@ class Box:
                         if r["text"] or r["text_layer"]:
                             put(f"text/{r['id']:05d}.txt", (r["text"] or r["text_layer"]).encode())
                         for e in self.q("SELECT * FROM history WHERE doc_id=? ORDER BY id", (r["id"],)):
-                            history.writerow([r["id"], e["at"], e["by"], e["what"], e["data"] or ""])
+                            history.writerow(cells([r["id"], e["at"], e["by"], e["what"], e["data"] or ""]))
                 put("register.csv", reg.getvalue().encode("utf-8-sig"))
                 put("history.csv", hist.getvalue().encode("utf-8-sig"))
                 facts = {"box": self.slug, "first": first, "last": last, "made": now(), "files": len(files),
@@ -651,15 +651,21 @@ CSV_HEAD = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", 
             "label", "ref", "note", "sha256", "vat_rates", "comment"]
 
 
+def cells(row):
+    """A row for a CSV that someone will open in a spreadsheet. Text off a receipt, a file name or a
+    comment that begins like a formula would be run as one there: it gets an apostrophe in front."""
+    return ["'" + v if isinstance(v, str) and v and v[0] in "=+-@\t\r" and not re.fullmatch(r"-?\d+([.,]\d+)?", v) else v for v in row]
+
+
 def csv_row(r):
     f = json.loads(r["fields"] or "{}")
-    return [r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
+    return cells([r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
             r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",
             r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
             f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
             f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
             r["note"] or "", r["sha"],
-            ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or []), r["comment"] or ""]
+            ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or []), r["comment"] or ""])
 
 
 def plain(text, most=40):
