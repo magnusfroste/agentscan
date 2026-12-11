@@ -10,6 +10,6 @@ if [ "$(id -u)" = "0" ]; then
   # Deepest first: a folder handed over before its files could no longer be entered by a root
   # that keeps only CHOWN (no DAC_OVERRIDE), as under cap_drop: ALL.
   find "$d" -depth ! -user scan -exec chown -h scan:scan {} +
-  exec su-exec scan "$@"
+  exec setpriv --reuid=10001 --regid=10001 --clear-groups "$@"
 fi
 exec "$@"

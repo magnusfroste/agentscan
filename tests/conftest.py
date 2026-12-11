@@ -30,7 +30,7 @@ DATA = tempfile.mkdtemp(prefix="agentscan-test-")
 os.environ.update(DATA_DIR=DATA, PORT=str(PORT), PUBLIC_URL=f"http://127.0.0.1:{PORT}",
                   MCP_KEYS=f"hermes:{KEY}:alfa,revisor:{OTHER_KEY}:beta", OPERATOR_TOKEN=OPERATOR, LINK_SECRET="s" * 40,
                   VISION_BASE_URL=f"http://127.0.0.1:{VISION_PORT}/v1", VISION_MODEL="fake-eyes", VISION_API_KEY="vision-key",
-                  MAX_FILE_MB="2", PAGE_LANG="sv")
+                  MAX_FILE_MB="2", PAGE_LANG="sv", OCR="off")  # the built-in reader has its own tests
 
 import reader  # noqa: E402
 import server  # noqa: E402
@@ -189,3 +189,27 @@ def fresh_fake():
     with server._fails_lock:
         server._fails.clear()
     yield
+
+
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+RECEIPT_LINES = ["Exempel Livs Örsundsbro", "Org.nr 556100-0001", "Kvitto 2026-11-14 kl 14:32", "Bensin 95        412,00",
+                 "Kaffe             25,00", "Kött & Grönsaker  89,50", "Moms 25%          87,40",
+                 "TOTALT           526,50 SEK", "Kort: **** **** **** 7129", "Tack för besöket!"]
+
+
+def receipt(lines=RECEIPT_LINES, tilt=0, quarter_turns=0):
+    """A printed receipt as a photo, in a font that has å, ä and ö; skipped where the font is missing."""
+    from PIL import Image, ImageDraw, ImageFont
+    if not os.path.exists(FONT):
+        pytest.skip("needs fonts-dejavu-core")
+    im = Image.new("RGB", (900, 120 + 90 * len(lines)), (250, 250, 245))
+    d, f = ImageDraw.Draw(im), ImageFont.truetype(FONT, 30)
+    for i, ln in enumerate(lines):
+        d.text((50, 60 + i * 90), ln, fill=(25, 25, 25), font=f)
+    if tilt:
+        im = im.rotate(tilt, expand=True, fillcolor=(120, 110, 100))
+    if quarter_turns:
+        im = im.rotate(90 * quarter_turns, expand=True)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return buf.getvalue()

@@ -1,12 +1,17 @@
 """AgentScan's reader: one page at a time, in the background.
 
-Every new page gets its picture made. If a vision model is set (VISION_BASE_URL, VISION_MODEL,
-any OpenAI-compatible endpoint), the page is read once: date, total, merchant, card digits and a
-transcription, so the person who scans sees at once whether the picture was good enough, and the
-agent searches text instead of opening 500 pictures. Without a model the page is only stored, and
-the agent reads the picture itself (get_image) and saves what it sees (set_reading).
+Every new page gets its picture made and is then read once, so the person who scans sees at once
+whether the picture was good enough, and the agent searches text instead of opening 500 pictures.
 
-A PDF with a text layer is read from that text: it is exact, and no picture is sent anywhere.
+  1. A PDF page with a text layer is read from that text: it is exact.
+  2. Otherwise the built-in OCR reads the picture, on this machine (ocr.py), and rules find the
+     date, the total, the card digits and the rest in the text (fields.py). OCR=off turns it off.
+  3. If a vision model is set (VISION_BASE_URL, VISION_MODEL, any OpenAI-compatible endpoint), it is
+     asked about the pages the first two left unclear: unreadable, or no total, or no date.
+     VISION_FOR=all sends it every page instead.
+
+With neither OCR nor a model, pages are only stored and the agent reads the pictures itself
+(get_image) and saves what it sees (set_reading).
 """
 import base64
 import json
@@ -17,12 +22,16 @@ import time
 import urllib.error
 import urllib.request
 
+import fields
+import ocr
 import store
 
 BASE = os.environ.get("VISION_BASE_URL", "").rstrip("/")
 KEY = os.environ.get("VISION_API_KEY", "")
 MODEL = os.environ.get("VISION_MODEL", "")
 TIMEOUT = float(os.environ.get("VISION_TIMEOUT", "120"))
+VISION_FOR = os.environ.get("VISION_FOR", "unclear").lower()  # unclear | all
+OCR = os.environ.get("OCR", "on").lower() not in ("off", "0", "false", "no") and ocr.available()
 ATTEMPTS = 3
 TEXT_LAYER_ENOUGH = 200  # characters; above this a PDF page is read from its text
 
@@ -40,6 +49,7 @@ Keys:
   "merchant": the seller's name as printed, or null
   "org_number": the seller's organisation or VAT number as printed, or null
   "card_last4": the last four digits of the payment card if printed, else null
+  "payment_method": "card", "cash", "swish" or "invoice" if the page says how it was paid, else null
   "invoice_number": the invoice or receipt number, or null
   "due_date": YYYY-MM-DD for an invoice, else null
   "payment_ref": the payment reference (OCR number, bankgiro or plusgiro) if printed, else null
@@ -53,12 +63,23 @@ _later = {}  # (box, doc id) -> not before this time, after a failed try
 BACKOFF = 20  # seconds, times the number of tries
 
 
-def configured():
+def vision():
     return bool(BASE and MODEL)
 
 
+def active():
+    """Whether anything here reads pages (a PDF's text layer is always read)."""
+    return OCR or vision()
+
+
 def describe():
-    return f"{MODEL} at {BASE}" if configured() else "off: pages are stored, the agent reads the pictures"
+    if OCR and vision():
+        return f"built-in OCR ({ocr.version()}), then {MODEL} for " + ("every page" if VISION_FOR == "all" else "the pages it leaves unclear")
+    if OCR:
+        return f"built-in OCR ({ocr.version()}, {ocr.cores()} core(s)): no picture leaves the service"
+    if vision():
+        return f"{MODEL} at {BASE}"
+    return "off: pages are stored, the agent reads the pictures"
 
 
 def parse(content):
@@ -91,36 +112,70 @@ def ask(picture, text_layer):
     return parse(answer["choices"][0]["message"]["content"])
 
 
+def local(box, doc, path):
+    """What this machine can say about the page without asking anyone: (fields, text, reader), or
+    None when there is neither a text layer nor OCR."""
+    layer = doc["text_layer"] or ""
+    if len(layer) >= TEXT_LAYER_ENOUGH:
+        return {**fields.extract(layer), "legible": True}, layer, "pdf text"
+    if not OCR:
+        return None
+    text, score, turns = ocr.read(path)
+    if turns:
+        box.turn(doc, turns)  # the page was photographed lying on its side
+    raw = fields.extract(text)
+    raw["legible"], raw["confidence"] = ocr.legible(text.splitlines(), score), score
+    if not raw["legible"]:
+        raw["note"] = "The text in the picture could not be read."
+    return raw, text, ocr.version()
+
+
+def unclear(raw):
+    return not raw["legible"] or raw.get("total") is None or raw.get("date") is None
+
+
 def read_one(box, doc):
-    """Make the page's picture and, with a model, read it. Returns the page's new state."""
+    """Make the page's picture and read it. Returns the page's new state."""
     try:
         path = box.derive(doc)
     except Exception as e:  # a picture Pillow or poppler cannot open
         box.run("UPDATE docs SET state='failed', error=? WHERE id=?", (f"Could not open the file ({type(e).__name__}).", doc["id"]))
         return "failed"
-    if not configured():
-        box.run("UPDATE docs SET state='stored' WHERE id=?", (doc["id"],))
-        return "stored"
     doc = box.doc(doc["id"])  # with the text layer derive() just read
+    found, broke = None, None
     try:
-        picture = None
-        if not (doc["text_layer"] and len(doc["text_layer"]) >= TEXT_LAYER_ENOUGH):
-            with open(path, "rb") as f:
-                picture = f.read()
-        raw = ask(picture, doc["text_layer"])
-        text = raw.get("text") if isinstance(raw.get("text"), str) else None
-        state, _ = box.save_reading(doc["id"], raw, text or doc["text_layer"], MODEL)
-        return state
+        found = local(box, doc, path)
     except Exception as e:
-        attempts = doc["attempts"] + 1
-        detail = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
-        if attempts >= ATTEMPTS:
-            box.run("UPDATE docs SET state='failed', attempts=?, error=? WHERE id=?",
-                    (attempts, f"The reader failed {attempts} times ({detail}).", doc["id"]))
-            return "failed"
-        box.run("UPDATE docs SET attempts=?, error=? WHERE id=?", (attempts, f"The reader failed ({detail}); trying again.", doc["id"]))
-        _later[(box.slug, doc["id"])] = time.time() + BACKOFF * attempts
-        return "queued"
+        broke = type(e).__name__
+    if vision() and (found is None or VISION_FOR == "all" or unclear(found[0])):
+        try:
+            picture = None
+            if not (doc["text_layer"] and len(doc["text_layer"]) >= TEXT_LAYER_ENOUGH):
+                with open(path, "rb") as f:
+                    picture = f.read()
+            raw = ask(picture, doc["text_layer"])
+            text = raw.get("text") if isinstance(raw.get("text"), str) else None
+            state, _ = box.save_reading(doc["id"], raw, text or (found[1] if found else doc["text_layer"]), MODEL)
+            return state
+        except Exception as e:
+            if found is None:  # nothing else to fall back on: try again, then say so
+                attempts = doc["attempts"] + 1
+                detail = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                if attempts >= ATTEMPTS:
+                    box.run("UPDATE docs SET state='failed', attempts=?, error=? WHERE id=?",
+                            (attempts, f"The reader failed {attempts} times ({detail}).", doc["id"]))
+                    return "failed"
+                box.run("UPDATE docs SET attempts=?, error=? WHERE id=?", (attempts, f"The reader failed ({detail}); trying again.", doc["id"]))
+                _later[(box.slug, doc["id"])] = time.time() + BACKOFF * attempts
+                return "queued"
+    if found:
+        state, _ = box.save_reading(doc["id"], found[0], found[1], found[2])
+        return state
+    if broke:
+        box.run("UPDATE docs SET state='failed', error=? WHERE id=?", (f"The built-in reader failed ({broke}).", doc["id"]))
+        return "failed"
+    box.run("UPDATE docs SET state='stored' WHERE id=?", (doc["id"],))
+    return "stored"
 
 
 def run(log):

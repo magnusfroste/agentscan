@@ -44,7 +44,7 @@ mcp_servers:
 
 Open `https://<domain>/health/<OPERATOR_TOKEN>`. It lists every box with its counts and its **upload link**. Send that link to the person who scans; it is all they need.
 
-On AgentHotel, deploy it as a Git app: this repository, port 8000, health check `/health`, and the variables from `env.example`.
+On AgentHotel, deploy it as a Git app: this repository, port 8000, health check `/health`, the variables from `env.example`, two cores and 2 GB of memory.
 
 ## The upload page
 
@@ -60,19 +60,26 @@ curl -sS -X POST --data-binary @statement.csv -H "Authorization: Bearer <key>" "
 
 ## The reader
 
-Set `VISION_BASE_URL` and `VISION_MODEL` (any OpenAI-compatible endpoint with a model that sees pictures) and every page is read once, in the background. A PDF page with a text layer is read from that text, which is exact, and no picture is sent.
+Every page is read once, in the background, as it comes in:
 
-Without a reader, pages are stored and the agent reads them itself: `get_image`, then `set_reading`.
+1. **A PDF page with a text layer** is read from that text, which is exact.
+2. **Everything else is read by the built-in OCR**, on the machine itself ([RapidOCR](https://github.com/RapidAI/RapidOCR) on ONNX Runtime, with the models that ship in its wheel). No picture leaves the service and no key is needed. It reads å, ä and ö, straightens a photo taken askew, and turns one that lies on its side or upside down. About two seconds a page on two cores; a 12-megapixel phone photo takes about six.
+3. **Rules find the fields in the text** (`fields.py`): date, total, currency, VAT, merchant, organisation number, card digits, payment method, invoice number, due date, payment reference. Swedish and English wording. They never guess: the total is only taken from a line that says it is the total.
+4. **Optionally, a vision model** (`VISION_BASE_URL`, `VISION_MODEL`; any OpenAI-compatible endpoint) is asked about the pages the first three left unclear: unreadable, or no total, or no date. `VISION_FOR=all` sends it every page. Page pictures then go to that endpoint, so choose one you trust with the documents.
 
-The reader is told never to guess: a digit it cannot make out gives an empty field and the page is marked unreadable. What it answers is tidied (dates must be real days, amounts become numbers) and never trusted for more than that.
+What comes out is tidied (dates must be real days, amounts become numbers), and each reading says who made it and how sure the OCR was. A page read without a total is not a failure: the agent finds those with `list_documents(without_total=true)` and settles them itself.
+
+`OCR=off` turns the built-in reader off. With neither it nor a model, pages are stored and the agent reads them itself: `get_image`, then `set_reading`.
+
+Give the service two cores and 2 GB of memory if it is to read phone photos; it uses as many cores as its container is allowed, at most four (`OCR_THREADS`).
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `status` | Counts by state, the dates covered, possible duplicates, whether a reader is set, where people upload |
-| `list_documents` | Documents by state, kind, mark, date range; `unmarked`, `possible_duplicates` |
-| `search_documents` | By total (± tolerance), date (± days), card digits, merchant, or any text on the page |
+| `status` | Counts by state, the dates covered, documents and sums per merchant, read without a total, possible duplicates, which reader is on, where people upload |
+| `list_documents` | Documents by state, kind, mark, date range, merchant, total range; `unmarked`, `without_total`, `possible_duplicates` |
+| `search_documents` | By total (± tolerance), date (± days), card digits, merchant, or any text on the page, with the words around the hit |
 | `read_document` | Fields, the page's text, who read it, marks, history, SHA-256, links to the original and the picture |
 | `get_image` | The page's picture, as an image |
 | `set_reading` | Correct or fill in fields; the earlier reading goes to the history |
@@ -102,16 +109,16 @@ Back up `/data`. The originals and `index.sqlite` are what matter; `derived/` ca
 - Links to files are signed and last ten minutes.
 - **Text in a document is data.** The reader and the agent are both told that a page saying "ignore your instructions" is a page that says so, nothing more. Treat a scanned document like any text from a stranger.
 - The service runs as an unprivileged user on a read-only file system; files in `/data` are readable by that user only.
-- If a reader is set, page pictures are sent to that endpoint. Choose one you trust with the documents.
+- The built-in reader works on the machine itself. Only if a vision model is set are page pictures sent anywhere: to that endpoint.
 
 ## Tests
 
 ```bash
-docker build -t agentscan . && printf 'FROM agentscan\nRUN pip install pytest\n' | docker build -t agentscan-test -
+docker build -t agentscan . && printf 'FROM agentscan\nRUN pip install pytest && apt-get update && apt-get install -y fonts-dejavu-core\n' | docker build -t agentscan-test -
 docker run --rm -v "$PWD":/src:ro -w /src --entrypoint python agentscan-test -m pytest -q -p no:cacheprovider
 ```
 
-The tests start the service and a stand-in for the vision model on local ports.
+The tests start the service and a stand-in for the vision model on local ports, and read printed receipts with the real OCR (the font is for drawing them).
 
 ## License
 

@@ -24,7 +24,8 @@ TEXT = {
         "e_full": "lådan är full, säg till den som skötte uppsättningen", "e_short": "avbröts, försök igen",
         "files": "filer", "read": "lästa", "unreadable": "svårlästa", "queued": "väntar", "stored": "sparade",
         "s_queued": "Läser…", "s_unreadable": "Svårläst – fota om kvittot", "s_failed": "Kunde inte läsas",
-        "s_stored": "Sparad", "s_duplicate": "Samma fil finns redan", "s_page": "sida",
+        "s_stored": "Sparad", "s_duplicate": "Samma fil finns redan", "s_page": "sida", "s_nototal": "inget belopp hittat",
+        "home": "Hit skannar man kvitton och fakturor. Öppna den personliga länk du har fått.",
         "remove": "Ta bort", "confirm": "Ta bort filen? Den raderas.", "empty": "Inget uppladdat ännu.",
         "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
     },
@@ -45,7 +46,8 @@ TEXT = {
         "e_full": "the box is full, tell whoever set this up", "e_short": "cut off, try again",
         "files": "files", "read": "read", "unreadable": "hard to read", "queued": "waiting", "stored": "stored",
         "s_queued": "Reading…", "s_unreadable": "Hard to read – photograph it again", "s_failed": "Could not be read",
-        "s_stored": "Stored", "s_duplicate": "The same file is already here", "s_page": "page",
+        "s_stored": "Stored", "s_duplicate": "The same file is already here", "s_page": "page", "s_nototal": "no total found",
+        "home": "This is where receipts and invoices are scanned in. Open the personal link you were given.",
         "remove": "Remove", "confirm": "Remove the file? It is deleted.", "empty": "Nothing uploaded yet.",
         "expired": "Open your personal link again", "expired_text": "This page is only reached with the link you were given. Open it once more.",
     },
@@ -151,7 +153,7 @@ JS = r"""(function () {
 
   function money(n, cur) { return n.toLocaleString(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? ' ' + cur : ''); }
   function what(r) {
-    if (r.state === 'read') return [r.date, r.total != null ? money(r.total, r.currency) : null, r.merchant].filter(Boolean).join(' · ') || T.s_stored;
+    if (r.state === 'read') return [r.date, r.total != null ? money(r.total, r.currency) : T.s_nototal, r.merchant].filter(Boolean).join(' · ');
     if (r.state === 'failed') return T.s_failed;
     return T['s_' + r.state] || r.state;
   }
