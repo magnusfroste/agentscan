@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import csv
+import io
 import json
 import os
 import urllib.request
@@ -301,3 +302,59 @@ def test_a_year_leaves_as_one_archive_that_proves_itself():
     assert tool("export_archive", date_from="2020-01-01", date_to="2019-01-01")[1]
     ok("restore_document", id=gone)
     assert ok("export_archive", year=2019)["files"] == 3
+
+
+def test_over_plain_http_a_page_is_sent_on_and_a_key_is_refused(monkeypatch, capsys):
+    monkeypatch.setattr(server, "PUBLIC_URL", "https://scan.example")
+    clear = {"X-Forwarded-Proto": "http"}
+    status, headers, _ = http("GET", "/upload", key=None, headers=clear)
+    assert status == 308 and headers["Location"] == "https://scan.example/upload"
+    assert http("GET", "/", key=None, headers={"CF-Visitor": '{"scheme":"http"}'})[0] == 308
+    status, _, body = http("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=clear)
+    assert status == 403 and b"https" in body  # a right key in clear is not served
+    assert "plain http: POST mcp" in capsys.readouterr().out
+    assert http("GET", "/health", key=None)[0] == 200  # the health check inside the machine says nothing about a proxy
+    assert rpc("tools/list")[0] == 200 and http("GET", "/", key=None, headers={"X-Forwarded-Proto": "https"})[0] == 200
+
+
+def test_the_log_says_who_did_what_and_not_what_the_box_holds(capsys):
+    doc = upload("hemligt namn på filen", date="2018-08-08", total=77.0, merchant="Exempel Hemlig")
+    ok("search_documents", merchant="Exempel Hemlig", text="hemligt ord", total=77)
+    ok("mark_document", id=doc, label="private", ref="konto 2893", note="lunch med Namn Namnsson")
+    ok("remove_document", id=doc, reason="fel person på kvittot")
+    ok("restore_document", id=doc)
+    out = capsys.readouterr().out
+    assert f'mark_document {{"id": {doc}' in out and '"total": 77' in out  # ids and numbers are there
+    for secret in ("hemlig", "Hemlig", "2893", "Namnsson", "fel person"):
+        assert secret not in out
+    assert "(.jpg)" in out
+
+
+def test_a_cell_that_looks_like_a_formula_is_not_one_in_the_csv():
+    doc = upload("formel", date="2018-08-09", total=-12.5, merchant="=HYPERLINK(\"http://x\")")
+    ok("comment_document", id=doc, comment="+46 70 000 00 00 ringde")
+    ok("mark_document", id=doc, label="ask", ref="-", note="@alla")
+    row = next(r for r in csv.DictReader(io.StringIO(fetch(ok("export_csv")["csv"]).decode("utf-8-sig"))) if r["id"] == str(doc))
+    assert row["merchant"] == "'=HYPERLINK(\"http://x\")" and row["comment"].startswith("'+46") and row["note"] == "'@alla"
+    assert row["ref"] == "'-" and row["total"] == "-12.50"  # an amount stays a number
+    assert ok("read_document", id=doc)["merchant"].startswith("=")  # the ledger itself keeps what was read
+
+
+def test_an_id_is_plain_digits_and_every_method_gets_an_answer():
+    cookie = session()
+    for bad in ("%C2%B2", "9" * 30, "1e3", "-1"):
+        assert http("GET", f"/upload/doc/{bad}", key=None, headers=cookie)[0] == 404
+    assert tool("read_document", id=10 ** 30)[1] and tool("read_document", id="²")[1]
+    for method in ("PUT", "PATCH", "OPTIONS", "DELETE"):
+        status, headers, _ = http(method, "/mcp", key=None)
+        assert status == 405 and headers["X-Content-Type-Options"] == "nosniff"
+    status, headers, _ = http("GET", "/health", key=None)
+    assert "sandbox" in headers["Content-Security-Policy"]
+    assert http("GET", "/upload/archive", key=None, headers={**cookie, "Sec-Fetch-Site": "cross-site"})[0] == 403
+
+
+def test_a_key_written_where_the_name_goes_does_not_reach_the_log(monkeypatch, capsys):
+    monkeypatch.setenv("MCP_KEYS", "s3cr3t" * 8 + ",ok:" + "k" * 40 + ":alfa")
+    assert list(server.load_keys().values()) == [("ok", "alfa")]
+    out = capsys.readouterr().out
+    assert "ignored" in out and "s3cr3ts3" not in out
