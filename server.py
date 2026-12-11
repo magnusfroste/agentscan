@@ -36,7 +36,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.3.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.3.1"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -500,10 +500,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":  # someone typed the address: say where the door is, not what is behind it
             t = page.TEXT[self.lang()]
             return self.html(200, page.message_page(self.lang(), "AgentScan", t["home"]))
-        if path == "/static/app.js":
-            return self.send(200, page.JS, "text/javascript; charset=utf-8", {"Cache-Control": "public, max-age=300"})
-        if path == "/static/app.css":
-            return self.send(200, page.CSS, "text/css; charset=utf-8", {"Cache-Control": "public, max-age=300"})
+        if path in ("/static/app.js", "/static/app.css"):  # the page asks with ?v=<fingerprint>: safe to keep for good
+            keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "no-cache"
+            body, kind = (page.JS, "text/javascript") if path.endswith(".js") else (page.CSS, "text/css")
+            return self.send(200, body, kind + "; charset=utf-8", {"Cache-Control": keep})
         if path.startswith("/health/"):  # the operator's view: every box and its upload link
             if not (OPERATOR and hmac.compare_digest(path[8:].encode(), OPERATOR.encode())):
                 return self.send(429 if refused(self, "operator token on /health") else 404, b'{"error":"not found"}')

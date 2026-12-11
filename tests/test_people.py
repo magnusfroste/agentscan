@@ -172,3 +172,12 @@ def test_a_row_opens_a_larger_picture_and_what_was_read():
     other = session("beta")  # another box's link sees nothing of this one
     assert http("GET", f"/upload/doc/{doc}", key=None, headers=other)[0] == 404
     assert http("GET", f"/upload/picture/{doc}", key=None, headers=other)[0] == 404
+
+
+def test_a_new_version_of_the_page_never_meets_an_old_script():
+    import page
+    body = http("GET", "/upload", key=None, headers=session())[2].decode()
+    assert f'/static/app.js?v={page.VERSION}' in body and f'/static/app.css?v={page.VERSION}' in body
+    assert "immutable" in http("GET", f"/static/app.js?v={page.VERSION}", key=None)[1]["Cache-Control"]
+    assert http("GET", "/static/app.js", key=None)[1]["Cache-Control"] == "no-cache"  # an address without the fingerprint is not kept
+    assert http("GET", "/upload", key=None, headers=session())[1]["Cache-Control"] == "no-store"
