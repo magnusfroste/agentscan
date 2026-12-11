@@ -1,0 +1,197 @@
+"""The page a person uploads from, on a phone. One HTML page, one script, one stylesheet.
+
+Nothing here is secret: the page is only reached with a session, and the script and stylesheet
+hold no data. Text that came out of a receipt is put on the page with textContent, never as HTML.
+"""
+import html
+import json
+
+TEXT = {
+    "sv": {
+        "title": "Skanna till {box}", "title_main": "Skanna in kvitton",
+        "lead": "Välj foton och PDF:er, eller fota ett kvitto. Filerna sparas precis som de är.",
+        "pick": "Välj filer", "shoot": "Fota ett kvitto",
+        "tips": "Så blir bilderna bra",
+        "tip": ["Ett kvitto per bild, lägg dem inte i en trave.",
+                "Hela kvittot i bild: totalbelopp, moms och kortets fyra sista siffror ska synas.",
+                "Rakt uppifrån, plant underlag, inga skuggor eller veck över siffrorna.",
+                "Färg och hög kvalitet. Använd inte svartvitt filter.",
+                "Ta gärna en månad i taget, så märks luckor tidigt.",
+                "Kontoutdrag från banken (csv eller xlsx) kan laddas upp här också."],
+        "sending": "Skickar {done} av {total}…", "sent": "Klart: {ok} av {total} skickade.",
+        "errors": "Gick inte att skicka:", "network": "ingen kontakt, försök igen",
+        "e_type": "inte ett foto, en PDF eller ett kontoutdrag", "e_size": "filen är för stor",
+        "e_full": "lådan är full, säg till den som skötte uppsättningen", "e_short": "avbröts, försök igen",
+        "files": "filer", "read": "lästa", "unreadable": "svårlästa", "queued": "väntar", "stored": "sparade",
+        "s_queued": "Läser…", "s_unreadable": "Svårläst – fota om kvittot", "s_failed": "Kunde inte läsas",
+        "s_stored": "Sparad", "s_duplicate": "Samma fil finns redan", "s_page": "sida",
+        "remove": "Ta bort", "confirm": "Ta bort filen? Den raderas.", "empty": "Inget uppladdat ännu.",
+        "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
+    },
+    "en": {
+        "title": "Scan to {box}", "title_main": "Scan receipts",
+        "lead": "Choose photos and PDFs, or take a picture of a receipt. Files are kept exactly as they are.",
+        "pick": "Choose files", "shoot": "Photograph a receipt",
+        "tips": "How to take good pictures",
+        "tip": ["One receipt per picture; do not stack them.",
+                "The whole receipt in the picture: total, VAT and the card's last four digits must show.",
+                "Straight from above, on a flat surface, no shadows or folds over the numbers.",
+                "Colour and high quality. Do not use a black-and-white filter.",
+                "One month at a time helps to spot gaps early.",
+                "Bank statements (csv or xlsx) can be uploaded here too."],
+        "sending": "Sending {done} of {total}…", "sent": "Done: {ok} of {total} sent.",
+        "errors": "Could not be sent:", "network": "no connection, try again",
+        "e_type": "not a photo, a PDF or a bank statement", "e_size": "the file is too large",
+        "e_full": "the box is full, tell whoever set this up", "e_short": "cut off, try again",
+        "files": "files", "read": "read", "unreadable": "hard to read", "queued": "waiting", "stored": "stored",
+        "s_queued": "Reading…", "s_unreadable": "Hard to read – photograph it again", "s_failed": "Could not be read",
+        "s_stored": "Stored", "s_duplicate": "The same file is already here", "s_page": "page",
+        "remove": "Remove", "confirm": "Remove the file? It is deleted.", "empty": "Nothing uploaded yet.",
+        "expired": "Open your personal link again", "expired_text": "This page is only reached with the link you were given. Open it once more.",
+    },
+}
+
+ACCEPT = "image/*,.heic,.heif,image/heic,image/heif,application/pdf,.pdf,.csv,.xlsx,.txt,.sie,.se"
+
+
+def language(header, forced=""):
+    if forced in TEXT:
+        return forced
+    return "sv" if (header or "").lower().lstrip().startswith("sv") else "en"
+
+
+def upload_page(box, lang):
+    t = TEXT[lang]
+    title = t["title_main"] if box == "main" else t["title"].format(box=box)
+    tips = "".join(f"<li>{html.escape(x)}</li>" for x in t["tip"])
+    return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css"></head>
+<body data-lang="{lang}" data-t="{html.escape(json.dumps(t, ensure_ascii=False), quote=True)}">
+<main>
+<h1>{html.escape(title)}</h1>
+<p class="lead">{html.escape(t["lead"])}</p>
+<div class="actions">
+<label class="button primary">{html.escape(t["pick"])}<input id="pick" class="hide" type="file" multiple accept="{ACCEPT}"></label>
+<label class="button">{html.escape(t["shoot"])}<input id="shoot" class="hide" type="file" accept="image/*" capture="environment"></label>
+</div>
+<p id="progress" role="status" aria-live="polite"></p>
+<div id="errors" role="alert"></div>
+<p id="counts"></p>
+<ul id="list"></ul>
+<details><summary>{html.escape(t["tips"])}</summary><ul class="tips">{tips}</ul></details>
+</main><script src="/static/app.js"></script></body></html>""".encode()
+
+
+def message_page(lang, title, text):
+    return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><main><h1>{html.escape(title)}</h1><p class="lead">{html.escape(text)}</p></main></body></html>""".encode()
+
+
+CSS = b""":root{--bg:#fbfaf7;--fg:#1c1b19;--muted:#6b6862;--line:#e3dfd6;--card:#fff;--accent:#0f766e;--accent-fg:#fff;--warn:#b45309;--bad:#b91c1c}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--fg:#eceae4;--muted:#a09c93;--line:#2e2c29;--card:#1d1c1a;--accent:#2dd4bf;--accent-fg:#06221f;--warn:#fbbf24;--bad:#f87171}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:40rem;margin:0 auto;padding:1.25rem 1rem 4rem}
+h1{font-size:1.5rem;line-height:1.2;margin:.5rem 0 .25rem}
+.lead{color:var(--muted);margin:0 0 1.25rem}
+.actions{display:grid;gap:.6rem}
+.button{display:block;text-align:center;padding:.95rem 1rem;border:1px solid var(--line);border-radius:.8rem;background:var(--card);font-weight:600;cursor:pointer}
+.button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+.button:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.hide{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+#progress{min-height:1.5rem;margin:1rem 0 0;font-weight:600}
+#errors{margin:.5rem 0 0;color:var(--bad);overflow-wrap:anywhere}
+#errors strong{display:block}
+#errors:empty{display:none}
+#counts{color:var(--muted);margin:.75rem 0;font-variant-numeric:tabular-nums}
+#list{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}
+#list li{display:grid;grid-template-columns:3.5rem 1fr auto;gap:.75rem;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:.5rem}
+#list img,#list .ph{width:3.5rem;height:3.5rem;object-fit:cover;border-radius:.5rem;background:var(--line)}
+#list .name{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
+#list .what{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#list .unreadable .what,#list .duplicate .what{color:var(--warn)}
+#list .failed .what{color:var(--bad)}
+#list button{border:0;background:none;color:var(--muted);font:inherit;font-size:.85rem;padding:.6rem .4rem;cursor:pointer;text-decoration:underline}
+#list .empty{display:block;color:var(--muted);text-align:center;padding:1.25rem}
+details{margin-top:2rem;color:var(--muted)}
+summary{cursor:pointer;font-weight:600;color:var(--fg)}
+.tips{padding-left:1.2rem}
+"""
+
+JS = r"""(function () {
+  var T = JSON.parse(document.body.dataset.t), lang = document.body.dataset.lang;
+  var $ = function (id) { return document.getElementById(id); };
+  var queue = [], active = 0, done = 0, total = 0, failed = [], timer = null;
+  var HEAD = { 'X-Scan': '1', 'Content-Type': 'application/octet-stream' };
+
+  function fill(s, o) { return s.replace(/\{(\w+)\}/g, function (_, k) { return o[k]; }); }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  function progress() {
+    $('progress').textContent = total ? fill(active || queue.length ? T.sending : T.sent, { done: done, total: total, ok: done - failed.length }) : '';
+    var box = $('errors'); box.textContent = '';
+    if (failed.length) { box.appendChild(el('strong', null, T.errors)); failed.forEach(function (f) { box.appendChild(el('div', null, f)); }); }
+  }
+  function pump() { while (active < 2 && queue.length) send(queue.shift()); progress(); }
+  function add(files) { for (var i = 0; i < files.length; i++) queue.push(files[i]); total += files.length; pump(); }
+
+  function send(file) {
+    active++;
+    fetch('/upload/file?name=' + encodeURIComponent(file.name || 'photo.jpg'), { method: 'POST', headers: HEAD, body: file, credentials: 'same-origin' })
+      .then(function (r) {
+        if (r.ok) return;
+        return r.json().catch(function () { return {}; }).then(function (j) { failed.push((file.name || '') + ': ' + (T['e_' + j.code] || j.error || r.status)); });
+      })
+      .catch(function () { failed.push((file.name || '') + ': ' + T.network); })
+      .then(function () { active--; done++; pump(); refresh(); });
+  }
+
+  function money(n, cur) { return n.toLocaleString(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? ' ' + cur : ''); }
+  function what(r) {
+    if (r.state === 'read') return [r.date, r.total != null ? money(r.total, r.currency) : null, r.merchant].filter(Boolean).join(' · ') || T.s_stored;
+    if (r.state === 'failed') return T.s_failed;
+    return T['s_' + r.state] || r.state;
+  }
+  function draw(data) {
+    var c = data.counts;
+    $('counts').textContent = c.files ? [c.files + ' ' + T.files, c.read ? c.read + ' ' + T.read : null,
+      c.unreadable ? c.unreadable + ' ' + T.unreadable : null, c.queued ? c.queued + ' ' + T.queued : null,
+      c.stored ? c.stored + ' ' + T.stored : null].filter(Boolean).join(' · ') : '';
+    var list = $('list'); list.textContent = '';
+    if (!data.rows.length) list.appendChild(el('li', 'empty', T.empty));
+    data.rows.forEach(function (r) {
+      var li = el('li', r.state), pic;
+      if (r.doc && r.picture) { pic = el('img'); pic.alt = ''; pic.loading = 'lazy'; pic.src = '/upload/thumb/' + r.doc; } else pic = el('div', 'ph');
+      var mid = el('div');
+      mid.appendChild(el('div', 'what', what(r)));
+      mid.appendChild(el('div', 'name', r.name + (r.pages > 1 ? ' · ' + T.s_page + ' ' + r.page + '/' + r.pages : '')));
+      li.appendChild(pic); li.appendChild(mid);
+      if (r.mine && (r.page === 1 || !r.doc)) {
+        var b = el('button', null, T.remove); b.type = 'button';
+        b.addEventListener('click', function () {
+          if (!confirm(T.confirm)) return;
+          fetch('/upload/remove?id=' + r.upload, { method: 'POST', headers: HEAD, credentials: 'same-origin' }).then(refresh);
+        });
+        li.appendChild(b);
+      } else li.appendChild(el('span'));
+      list.appendChild(li);
+    });
+    clearTimeout(timer);
+    if (c.queued) timer = setTimeout(refresh, 2000);
+  }
+  function refresh() {
+    fetch('/upload/list', { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      return r.json();
+    }).then(function (d) { if (d) draw(d); }).catch(function () { clearTimeout(timer); timer = setTimeout(refresh, 8000); });
+  }
+
+  ['pick', 'shoot'].forEach(function (id) {
+    $(id).addEventListener('change', function (e) { add(e.target.files); e.target.value = ''; });
+  });
+  refresh();
+})();
+""".encode()

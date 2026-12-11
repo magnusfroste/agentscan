@@ -1,0 +1,157 @@
+"""What a person meets: the personal link, the upload page, and what happens to a file."""
+import hashlib
+import json
+import os
+
+import server
+import store
+from conftest import FAKE, OPERATOR, http, jpeg, pdf, person_upload, session, settle
+
+
+def listing(cookie):
+    return json.loads(http("GET", "/upload/list", key=None, headers=cookie)[2])
+
+
+def test_nothing_opens_without_the_link():
+    assert http("GET", "/upload", key=None)[0] == 401
+    assert http("GET", "/upload/list", key=None)[0] == 401
+    assert http("GET", "/u/" + "x" * 40, key=None)[0] == 404
+    assert http("POST", "/upload/file?name=a.jpg", raw=jpeg("a"), key=None, headers={"X-Scan": "1"})[0] == 401
+    assert http("GET", "/health/" + "x" * 40, key=None)[0] == 404
+    assert http("GET", "/health", key=None)[0] == 200
+
+
+def test_the_link_gives_a_session_and_keeps_the_code_out_of_the_page():
+    status, headers, _ = http("GET", f"/u/{server.upload_code('alfa')}", key=None)
+    assert status == 303 and headers["Location"] == "/upload"
+    cookie = headers["Set-Cookie"]
+    assert "HttpOnly" in cookie and "SameSite=Lax" in cookie and "Path=/upload" in cookie
+    status, headers, body = http("GET", "/upload", key=None, headers={"Cookie": cookie.split(";")[0]})
+    assert status == 200 and "Skanna till alfa" in body.decode()
+    assert server.upload_code("alfa") not in body.decode() and OPERATOR not in body.decode()
+    assert "script-src 'self'" in headers["Content-Security-Policy"] and headers["X-Robots-Tag"].startswith("noindex")
+
+
+def test_another_site_cannot_upload_with_the_persons_cookie():
+    status, _, _ = http("POST", "/upload/file?name=a.jpg", raw=jpeg("csrf"), key=None, headers=session())
+    assert status == 403  # no X-Scan header: a plain form post from elsewhere
+
+
+def test_a_photo_is_stored_untouched_read_and_shown():
+    cookie, data = session(), jpeg("livs 135", exif_time="2026:10:05 13:22:10")
+    status, _, body = person_upload("IMG_0412.JPG", data, cookie=cookie)
+    assert status == 200
+    out = json.loads(body)
+    settle()
+    b = store.box("alfa")
+    u = b.one("SELECT * FROM uploads WHERE id=?", (out["upload"],))
+    assert u["name"] == "IMG_0412.JPG" and u["by"] == "person" and u["taken_at"] == "2026-10-05T13:22:10"
+    with open(b.original(u["sha"], "jpg"), "rb") as f:
+        assert f.read() == data and hashlib.sha256(data).hexdigest() == u["sha"]
+    assert os.stat(b.original(u["sha"], "jpg")).st_mode & 0o077 == 0
+    row = next(r for r in listing(cookie)["rows"] if r["upload"] == out["upload"])
+    assert row["state"] == "read" and row["total"] == 135.0 and row["merchant"] == "Exempel Livs" and row["mine"]
+    status, headers, thumb = http("GET", f"/upload/thumb/{row['doc']}", key=None, headers=cookie)
+    assert status == 200 and thumb[:3] == b"\xff\xd8\xff" and len(thumb) < len(data)
+    assert FAKE.calls[-1]["image"] and FAKE.calls[-1]["auth"] == "Bearer vision-key" and FAKE.calls[-1]["model"] == "fake-eyes"
+
+
+def test_the_same_file_again_is_said_and_not_stored_twice():
+    cookie, data = session(), jpeg("twice")
+    first = json.loads(person_upload("a.jpg", data, cookie=cookie)[2])
+    again = json.loads(person_upload("b.jpg", data, cookie=cookie)[2])
+    assert again["duplicate_of"] == first["upload"] and again["documents"] == []
+    settle()
+    rows = listing(cookie)["rows"]
+    assert next(r for r in rows if r["upload"] == again["upload"])["state"] == "duplicate"
+    assert store.box("alfa").counts()["same_file_again"] >= 1
+
+
+def test_a_hard_to_read_receipt_is_said_at_once():
+    FAKE.answer = {"text": "???", "legible": False, "date": None, "total": None}
+    cookie = session()
+    out = json.loads(person_upload("blurry.jpg", jpeg("blurry"), cookie=cookie)[2])
+    settle()
+    assert next(r for r in listing(cookie)["rows"] if r["upload"] == out["upload"])["state"] == "unreadable"
+
+
+def test_a_person_can_take_a_file_back_and_it_is_deleted():
+    cookie, data = session(), jpeg("private photo")
+    out = json.loads(person_upload("oops.jpg", data, cookie=cookie)[2])
+    settle()
+    b = store.box("alfa")
+    path = b.original(hashlib.sha256(data).hexdigest(), "jpg")
+    assert os.path.exists(path)
+    assert http("POST", f"/upload/remove?id={out['upload']}", raw=b"", key=None, headers={**cookie, "X-Scan": "1"})[0] == 200
+    assert not os.path.exists(path) and not os.path.exists(b.page_path(hashlib.sha256(data).hexdigest(), 1))
+    assert all(r["upload"] != out["upload"] for r in listing(cookie)["rows"])
+    doc = b.one("SELECT * FROM docs WHERE upload_id=?", (out["upload"],))
+    assert doc["state"] == "removed" and doc["text"] is None and doc["merchant"] is None
+    assert http("POST", f"/upload/remove?id={out['upload']}", raw=b"", key=None, headers={**cookie, "X-Scan": "1"})[0] == 404
+
+
+def test_what_is_not_a_scan_is_refused_and_too_large_too():
+    cookie = session()
+    assert person_upload("page.html", b"<html><script>alert(1)</script></html>", cookie=cookie)[0] == 415
+    assert person_upload("tool.jpg", b"MZ\x90\x00" + b"\x00" * 200, cookie=cookie)[0] == 415  # the name does not decide
+    assert person_upload("big.jpg", b"\xff\xd8\xff" + b"0" * (2 * 1024 * 1024 + 1), cookie=cookie)[0] == 413
+    assert not os.listdir(store.box("alfa").tmp)
+
+
+def test_a_pdf_gets_one_document_per_page_and_is_read_from_its_text():
+    long = "\n".join(["Faktura 2026-118 fran Exempel Bygg AB, org.nr 556100-0001."] * 6)  # lines that fit the page
+    FAKE.answer = lambda parts: {"kind": "invoice", "date": "2026-09-30", "total": "10 502,56", "currency": "SEK",
+                                 "merchant": "Exempel Bygg AB", "invoice_number": "2026-118", "legible": True}
+    cookie = session()
+    data = pdf([long + "\nSida 1", long + "\nSida 2"])
+    out = json.loads(person_upload("faktura.pdf", data, cookie=cookie)[2])
+    assert out["pages"] == 2 and len(out["documents"]) == 2
+    settle()
+    b = store.box("alfa")
+    docs = b.q("SELECT * FROM docs WHERE upload_id=? ORDER BY page", (out["upload"],))
+    assert [d["state"] for d in docs] == ["read", "read"] and docs[0]["total"] == 10502.56
+    assert "Sida 1" in docs[0]["text_layer"] and "Sida 2" in docs[1]["text_layer"]
+    assert not any(c["image"] for c in FAKE.calls) and "Faktura 2026-118" in FAKE.calls[0]["text"]
+    assert os.path.exists(b.page_path(hashlib.sha256(data).hexdigest(), 2))  # the picture is still made, for people and get_image
+
+
+def test_a_bank_export_is_kept_and_not_read():
+    cookie, data = session(), "Datum;Text;Belopp\n2026-10-05;EXEMPEL LIVS;-135,00\n".encode()
+    out = json.loads(person_upload("kontoutdrag-2026.csv", data, cookie=cookie)[2])
+    settle()
+    doc = store.box("alfa").one("SELECT * FROM docs WHERE upload_id=?", (out["upload"],))
+    assert doc["state"] == "stored" and not FAKE.calls
+
+
+def test_a_new_operator_token_ends_the_sessions(monkeypatch):
+    cookie = session()
+    assert http("GET", "/upload/list", key=None, headers=cookie)[0] == 200
+    monkeypatch.setattr(server, "OPERATOR", "n" * 40)
+    assert http("GET", "/upload/list", key=None, headers=cookie)[0] == 401
+
+
+def test_the_operator_sees_every_box_and_its_link():
+    status, _, body = http("GET", f"/health/{OPERATOR}", key=None)
+    view = json.loads(body)
+    assert status == 200 and [b["box"] for b in view["boxes"]] == ["alfa", "beta"]
+    assert view["boxes"][0]["upload_link"].endswith("/u/" + server.upload_code("alfa"))
+    assert view["boxes"][0]["keys"] == ["hermes"] and "kkkk" not in body.decode()
+
+
+def test_an_iphone_heic_photo_is_kept_as_heic_and_gets_a_jpeg_picture():
+    import io
+    import pillow_heif
+    from PIL import Image
+    pillow_heif.register_heif_opener()
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 960), (240, 240, 235)).save(buf, "HEIF", quality=80)
+    data, cookie = buf.getvalue(), session()
+    out = json.loads(person_upload("IMG_2291.HEIC", data, cookie=cookie)[2])
+    settle()
+    b = store.box("alfa")
+    sha = hashlib.sha256(data).hexdigest()
+    with open(b.original(sha, "heic"), "rb") as f:
+        assert f.read() == data  # the original stays HEIC
+    with open(b.page_path(sha, 1), "rb") as f:
+        assert f.read(3) == b"\xff\xd8\xff"  # what people and the reader see is a JPEG made from it
+    assert next(r for r in listing(cookie)["rows"] if r["upload"] == out["upload"])["state"] == "read"

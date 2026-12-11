@@ -1,0 +1,456 @@
+"""AgentScan storage: boxes, originals, and the index an agent searches.
+
+A box is one client's pile of scanned receipts and invoices. Everything about a box lives in its
+own folder under DATA_DIR/boxes/<box>:
+
+  originals/<sha256>.<ext>   the file exactly as it was uploaded; never changed, never renamed again
+  derived/<sha256>/p001.jpg  one picture per page, made from the original; can be made again
+  index.sqlite               what was uploaded, what each page says, and what an agent decided
+
+Two layers, kept apart on purpose. The original is the evidence. What was read out of it (text,
+date, total) is derived, says who read it, and can be redone; it never replaces the file.
+"""
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import threading
+from datetime import date, datetime, timezone
+
+DATA = os.environ.get("DATA_DIR", "/data")
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+DEFAULT = "main"
+MAX_FILE = int(float(os.environ.get("MAX_FILE_MB", "40")) * 1024 * 1024)
+MAX_BOX = int(float(os.environ.get("MAX_BOX_GB", "20")) * 1024 ** 3)
+MAX_PAGES = 200  # of one PDF
+PAGE_PX = 2200   # longest side of a page picture
+TEXT_MAX = 20000
+
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
+TEXT_FILES = {"csv": "text/csv", "txt": "text/plain", "sie": "text/plain", "se": "text/plain"}
+STATES = ("queued", "read", "unreadable", "failed", "stored", "removed")
+FIELDS = ("date", "total", "currency", "vat", "merchant", "org_number", "card_last4", "kind",
+          "invoice_number", "due_date", "payment_ref", "legible", "note")
+KINDS = ("receipt", "invoice", "credit_note", "statement", "other")
+COLUMNS = ("date", "total", "currency", "merchant", "card_last4", "kind")  # of FIELDS, also columns
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS uploads(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sha TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL,
+  mime TEXT NOT NULL, ext TEXT NOT NULL, type TEXT NOT NULL, by TEXT NOT NULL, uploaded_at TEXT NOT NULL,
+  duplicate_of INTEGER, removed_at TEXT, removed_by TEXT, pages INTEGER NOT NULL DEFAULT 1, taken_at TEXT);
+CREATE INDEX IF NOT EXISTS uploads_sha ON uploads(sha);
+CREATE TABLE IF NOT EXISTS docs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id INTEGER NOT NULL, page INTEGER NOT NULL,
+  state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT,
+  text_layer TEXT, text TEXT, reader TEXT, read_at TEXT,
+  date TEXT, total REAL, currency TEXT, merchant TEXT, card_last4 TEXT, kind TEXT, fields TEXT,
+  label TEXT, ref TEXT, note TEXT, labelled_by TEXT, labelled_at TEXT);
+CREATE INDEX IF NOT EXISTS docs_upload ON docs(upload_id);
+CREATE INDEX IF NOT EXISTS docs_state ON docs(state);
+CREATE TABLE IF NOT EXISTS history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER NOT NULL, at TEXT NOT NULL, by TEXT NOT NULL,
+  what TEXT NOT NULL, data TEXT);
+"""
+JOIN = ("SELECT d.*, u.name, u.pages, u.uploaded_at, u.by, u.sha, u.bytes, u.mime, u.ext, u.type, u.taken_at "
+        "FROM docs d JOIN uploads u ON u.id = d.upload_id ")
+
+
+class Refused(ValueError):
+    """An upload that is not taken in; the text is for the agent who sent it, the code for the
+    upload page, which says it in the person's language."""
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_name(name):
+    """The file's own name, for showing. Never used as a path."""
+    name = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    return name[:200] or "file"
+
+
+def sniff(head, name):
+    """(mime, extension, type) from the first bytes, or None for what a box does not take.
+    type is image, pdf or file (a bank export: kept and handed to the agent, never read here)."""
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg", "image"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "png", "image"
+    if head[:5] == b"%PDF-":
+        return "application/pdf", "pdf", "pdf"
+    if head[4:8] == b"ftyp" and head[8:12] in HEIF_BRANDS:
+        return "image/heic", "heic", "image"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp", "webp", "image"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff", "tif", "image"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext in TEXT_FILES and b"\x00" not in head:
+        return TEXT_FILES[ext], ext, "file"
+    if ext == "xlsx" and head[:4] == b"PK\x03\x04":
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", "file"
+    return None
+
+
+def pdf_pages(path):
+    """How many pages a PDF has, or None when poppler cannot open it (encrypted, damaged)."""
+    try:
+        out = subprocess.run(["pdfinfo", path], capture_output=True, timeout=30, check=True).stdout.decode("utf-8", "replace")
+        return max(1, int(re.search(r"^Pages:\s+(\d+)", out, re.M).group(1)))
+    except (subprocess.SubprocessError, OSError, AttributeError, ValueError):
+        return None
+
+
+def a_date(value):
+    """ÅÅÅÅ-MM-DD that is a real day, else None."""
+    try:
+        return date.fromisoformat(str(value).strip()[:10]).isoformat()
+    except ValueError:
+        return None
+
+
+def number(value):
+    """A money amount from 135, "135,00" or "1 234.50 kr", else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        n = float(value)
+    else:
+        s = re.sub(r"[^\d,.\-]", "", str(value).replace("\u2212", "-"))
+        if "," in s and "." in s:  # the last one is the decimal sign
+            s = s.replace("." if s.rfind(",") > s.rfind(".") else ",", "")
+        s = s.replace(",", ".")
+        try:
+            n = float(s)
+        except ValueError:
+            return None
+    return round(n, 2) if abs(n) < 1e10 else None
+
+
+def normalise(raw):
+    """What a reader said, as the fields the index keeps. Anything it cannot use becomes None:
+    a reading is never refused for one odd field."""
+    def text(key, n):
+        v = raw.get(key)
+        v = re.sub(r"\s+", " ", str(v)).strip() if v not in (None, "", [], {}) and not isinstance(v, bool) else ""
+        return v[:n] or None
+
+    out = {"date": a_date(raw.get("date")), "total": number(raw.get("total")), "vat": number(raw.get("vat")),
+           "due_date": a_date(raw.get("due_date")), "merchant": text("merchant", 120),
+           "org_number": text("org_number", 24), "invoice_number": text("invoice_number", 40),
+           "payment_ref": text("payment_ref", 40), "note": text("note", 300)}
+    cur = (text("currency", 8) or "").upper()
+    out["currency"] = cur if re.fullmatch(r"[A-Z]{3}", cur) else None
+    card = re.sub(r"\D", "", str(raw.get("card_last4") or ""))
+    out["card_last4"] = card[-4:] if len(card) >= 4 else None
+    kind = (text("kind", 20) or "").lower()
+    out["kind"] = kind if kind in KINDS else None
+    legible = raw.get("legible")
+    out["legible"] = bool(legible) if isinstance(legible, bool) else out["total"] is not None or out["date"] is not None
+    return out
+
+
+_heif_ready = False
+
+
+def _heif():
+    """Let Pillow open an iPhone's HEIC photos."""
+    global _heif_ready
+    if not _heif_ready:
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        _heif_ready = True
+
+
+class Box:
+    def __init__(self, slug):
+        self.slug = slug
+        self.dir = os.path.join(DATA, "boxes", slug)
+        self.originals, self.derived, self.tmp = (os.path.join(self.dir, d) for d in ("originals", "derived", "tmp"))
+        for d in (self.dir, self.originals, self.derived, self.tmp):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        for left in os.listdir(self.tmp):  # an upload cut off by a restart
+            os.remove(os.path.join(self.tmp, left))
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(os.path.join(self.dir, "index.sqlite"), check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    # --- small helpers ------------------------------------------------------------------------
+    def q(self, sql, args=()):
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def one(self, sql, args=()):
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
+
+    def run(self, sql, args=()):
+        with self.lock:
+            return self.db.execute(sql, args).lastrowid
+
+    def original(self, sha, ext):
+        return os.path.join(self.originals, f"{sha}.{ext}")
+
+    def page_path(self, sha, page):
+        return os.path.join(self.derived, sha, f"p{page:03d}.jpg")
+
+    def used(self):
+        return self.one("SELECT COALESCE(SUM(b), 0) AS n FROM (SELECT MAX(bytes) AS b FROM uploads "
+                        "WHERE removed_at IS NULL GROUP BY sha)")["n"]
+
+    def log(self, doc_id, by, what, data=None):
+        self.run("INSERT INTO history(doc_id, at, by, what, data) VALUES (?,?,?,?,?)",
+                 (doc_id, now(), by, what, json.dumps(data, ensure_ascii=False) if data is not None else None))
+
+    # --- taking a file in ---------------------------------------------------------------------
+    def add(self, name, read, size, by):
+        """Store one uploaded file. read(n) gives its bytes; by is who sent it ("person" or an
+        agent's name). Returns what happened, for the upload page and the agent."""
+        if not 0 < size <= MAX_FILE:
+            raise Refused("size", f"A file may be at most {MAX_FILE // (1024 * 1024)} MB.")
+        name = clean_name(name)
+        tmp = os.path.join(self.tmp, secrets.token_hex(12))
+        digest, head, left = hashlib.sha256(), b"", size
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                while left:
+                    chunk = read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    if len(head) < 64:
+                        head += chunk[:64 - len(head)]
+                    digest.update(chunk)
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise Refused("short", "The upload was cut short. Send the file again.")
+            kind = sniff(head, name)
+            if not kind:
+                raise Refused("type", "Not a photo, a PDF or a bank export (csv, xlsx, txt, sie).")
+            mime, ext, typ = kind
+            sha = digest.hexdigest()
+            with self.lock:
+                first = self.one("SELECT id FROM uploads WHERE sha=? AND removed_at IS NULL AND duplicate_of IS NULL "
+                                 "ORDER BY id LIMIT 1", (sha,))
+                if first:  # the same bytes again: said, kept as a fact, the file is not stored twice
+                    uid = self.run("INSERT INTO uploads(sha,name,bytes,mime,ext,type,by,uploaded_at,duplicate_of,pages) "
+                                   "VALUES (?,?,?,?,?,?,?,?,?,0)", (sha, name, size, mime, ext, typ, by, now(), first["id"]))
+                    return {"upload": uid, "name": name, "duplicate_of": first["id"], "documents": []}
+                if self.used() + size > MAX_BOX:
+                    raise Refused("full", "The box is full. Tell the operator.")
+                path = self.original(sha, ext)
+                os.replace(tmp, path)
+                pages, state, error = 1, "queued" if typ != "file" else "stored", None
+                if typ == "pdf":
+                    n = pdf_pages(path)
+                    if n is None:
+                        state, error = "failed", "The PDF could not be opened (encrypted or damaged)."
+                    elif n > MAX_PAGES:
+                        pages, state, error = n, "failed", f"The PDF has {n} pages; at most {MAX_PAGES} are read."
+                    else:
+                        pages = n
+                uid = self.run("INSERT INTO uploads(sha,name,bytes,mime,ext,type,by,uploaded_at,pages) VALUES (?,?,?,?,?,?,?,?,?)",
+                               (sha, name, size, mime, ext, typ, by, now(), pages))
+                docs = [self.run("INSERT INTO docs(upload_id,page,state,error) VALUES (?,?,?,?)", (uid, p, state, error))
+                        for p in range(1, (pages if state != "failed" else 1) + 1)]
+                return {"upload": uid, "name": name, "duplicate_of": None, "documents": docs, "pages": pages}
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    def remove(self, upload_id, by, only_by=None):
+        """Take an upload back: the file is deleted, the row stays and says so. A person removes
+        only what a person uploaded (only_by). Copies of the same file go with their first."""
+        with self.lock:
+            u = self.one("SELECT * FROM uploads WHERE id=? AND removed_at IS NULL", (upload_id,))
+            if not u or (only_by and u["by"] != only_by):
+                return False
+            ids = [upload_id] + ([r["id"] for r in self.q("SELECT id FROM uploads WHERE duplicate_of=? AND removed_at IS NULL",
+                                                           (upload_id,))] if u["duplicate_of"] is None else [])
+            for i in ids:
+                self.run("UPDATE uploads SET removed_at=?, removed_by=? WHERE id=?", (now(), by, i))
+            if u["duplicate_of"] is None:
+                for d in self.q("SELECT id FROM docs WHERE upload_id=?", (upload_id,)):
+                    self.run("UPDATE docs SET state='removed', text=NULL, text_layer=NULL, fields=NULL, date=NULL, "
+                             "total=NULL, currency=NULL, merchant=NULL, card_last4=NULL, kind=NULL WHERE id=?", (d["id"],))
+                    self.log(d["id"], by, "removed")
+                for path in [self.original(u["sha"], u["ext"])] + [self.page_path(u["sha"], p) for p in range(1, u["pages"] + 1)]:
+                    if os.path.exists(path):
+                        os.remove(path)
+            return True
+
+    # --- pictures and text made from the original ---------------------------------------------
+    def derive(self, doc):
+        """Make the page's picture (and, for a PDF, read its text layer). Returns the picture's
+        path, or None for a file that has none. The original is only read."""
+        from PIL import Image, ImageOps  # here, so the index can be used without Pillow
+        Image.MAX_IMAGE_PIXELS = 120_000_000
+        _heif()
+        src, out = self.original(doc["sha"], doc["ext"]), self.page_path(doc["sha"], doc["page"])
+        if doc["type"] == "file":
+            return None
+        os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
+        if doc["type"] == "pdf":
+            if not os.path.exists(out):
+                subprocess.run(["pdftoppm", "-f", str(doc["page"]), "-l", str(doc["page"]), "-r", "170", "-jpeg",
+                                "-singlefile", src, out[:-4]], capture_output=True, timeout=120, check=True)
+            if doc["text_layer"] is None:
+                text = subprocess.run(["pdftotext", "-f", str(doc["page"]), "-l", str(doc["page"]), "-layout", src, "-"],
+                                      capture_output=True, timeout=60).stdout.decode("utf-8", "replace").strip()
+                self.run("UPDATE docs SET text_layer=? WHERE id=?", (text[:TEXT_MAX], doc["id"]))
+            return out
+        if not os.path.exists(out):
+            with Image.open(src) as im:
+                taken = (im.getexif().get_ifd(0x8769) or {}).get(0x9003)  # DateTimeOriginal
+                if taken and re.fullmatch(r"\d{4}:\d\d:\d\d \d\d:\d\d:\d\d", str(taken)):
+                    self.run("UPDATE uploads SET taken_at=? WHERE id=?", (str(taken).replace(":", "-", 2).replace(" ", "T"), doc["upload_id"]))
+                im = ImageOps.exif_transpose(im).convert("RGB")  # upright, as the phone showed it
+                im.thumbnail((PAGE_PX, PAGE_PX))
+                im.save(out + ".tmp", "JPEG", quality=88)
+            os.replace(out + ".tmp", out)
+        return out
+
+    def picture(self, doc, px):
+        """The page's picture as JPEG bytes, at most px on its longest side; None if there is none yet."""
+        from PIL import Image
+        path = self.page_path(doc["sha"], doc["page"])
+        if not os.path.exists(path):
+            return None
+        with Image.open(path) as im:
+            im.thumbnail((px, px))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=85)
+            return buf.getvalue()
+
+    # --- reading and deciding -----------------------------------------------------------------
+    def doc(self, doc_id):
+        return self.one(JOIN + "WHERE d.id=?", (doc_id,))
+
+    def next_queued(self, skip=()):
+        marks = ",".join("?" * len(skip))
+        return self.one(JOIN + f"WHERE d.state='queued' AND d.id NOT IN ({marks}) ORDER BY d.id LIMIT 1", tuple(skip))
+
+    def save_reading(self, doc_id, raw, text, reader):
+        """Put a reading on a page. The one before it goes to the history."""
+        f = normalise(raw)
+        with self.lock:
+            old = self.one("SELECT fields, reader, read_at FROM docs WHERE id=?", (doc_id,))
+            if old and old["fields"]:
+                self.log(doc_id, reader, "reading replaced", {"reader": old["reader"], "read_at": old["read_at"],
+                                                              "fields": json.loads(old["fields"])})
+            state = "read" if f["legible"] else "unreadable"
+            self.run("UPDATE docs SET state=?, error=NULL, reader=?, read_at=?, text=COALESCE(?, text), fields=?, "
+                     "date=?, total=?, currency=?, merchant=?, card_last4=?, kind=? WHERE id=?",
+                     (state, reader, now(), text[:TEXT_MAX] if text else None, json.dumps(f, ensure_ascii=False),
+                      f["date"], f["total"], f["currency"], f["merchant"], f["card_last4"], f["kind"], doc_id))
+            return state, f
+
+    def mark(self, doc_id, label, ref, note, by):
+        self.run("UPDATE docs SET label=?, ref=?, note=?, labelled_by=?, labelled_at=? WHERE id=?",
+                 (label or None, ref or None, note or None, by, now(), doc_id))
+        self.log(doc_id, by, "marked", {"label": label or None, "ref": ref or None, "note": note or None})
+
+    # --- what an agent asks -------------------------------------------------------------------
+    def search(self, a, limit=50, offset=0):
+        where, args = ["d.state != 'removed'"], []
+
+        def add(sql, *values):
+            where.append(sql)
+            args.extend(values)
+
+        if a.get("state"):
+            add("d.state = ?", a["state"])
+        if a.get("kind"):
+            add("d.kind = ?", a["kind"])
+        if a.get("label") is not None:
+            add("d.label = ?", a["label"]) if a["label"] else add("d.label IS NULL")
+        if a.get("text"):
+            like = "%" + str(a["text"]).replace("%", r"\%").replace("_", r"\_") + "%"
+            add(r"(d.text LIKE ? ESCAPE '\' OR d.text_layer LIKE ? ESCAPE '\' OR d.merchant LIKE ? ESCAPE '\' "
+                r"OR u.name LIKE ? ESCAPE '\')", like, like, like, like)
+        if a.get("merchant"):
+            add(r"d.merchant LIKE ? ESCAPE '\'", "%" + str(a["merchant"]).replace("%", r"\%").replace("_", r"\_") + "%")
+        if a.get("card_last4"):
+            add("d.card_last4 = ?", str(a["card_last4"])[-4:])
+        if a.get("total") is not None:
+            total = number(a["total"])
+            if total is None:
+                raise ValueError("total must be a number")
+            add("ABS(d.total - ?) <= ?", total, float(a.get("tolerance") or 0) + 0.005)
+        if a.get("total_min") is not None:
+            add("d.total >= ?", float(a["total_min"]))
+        if a.get("total_max") is not None:
+            add("d.total <= ?", float(a["total_max"]))
+        if a.get("date"):
+            day = a_date(a["date"])
+            if not day:
+                raise ValueError("date must be YYYY-MM-DD")
+            days = max(0, min(int(a.get("days") or 0), 366))
+            add("d.date BETWEEN date(?, ?) AND date(?, ?)", day, f"-{days} days", day, f"+{days} days")
+        for key, op in (("date_from", ">="), ("date_to", "<=")):
+            if a.get(key):
+                day = a_date(a[key])
+                if not day:
+                    raise ValueError(f"{key} must be YYYY-MM-DD")
+                add(f"d.date {op} ?", day)
+        if a.get("possible_duplicates"):
+            add("d.date IS NOT NULL AND d.total IS NOT NULL AND (SELECT COUNT(*) FROM docs x WHERE x.state='read' "
+                "AND x.date = d.date AND x.total = d.total AND x.id != d.id) > 0")
+        sql = JOIN + "WHERE " + " AND ".join(where)
+        total = self.one(f"SELECT COUNT(*) AS n FROM ({sql})", args)["n"]
+        order = "d.date, d.total, d.id" if a.get("possible_duplicates") else "d.id"
+        rows = self.q(sql + f" ORDER BY {order} LIMIT ? OFFSET ?", args + [max(1, min(int(limit), 500)), max(0, int(offset))])
+        return total, rows
+
+    def counts(self):
+        states = {r["state"]: r["n"] for r in self.q("SELECT state, COUNT(*) AS n FROM docs GROUP BY state")}
+        up = self.one("SELECT COUNT(*) AS files, SUM(duplicate_of IS NOT NULL) AS dups FROM uploads WHERE removed_at IS NULL")
+        span = self.one("SELECT MIN(date) AS a, MAX(date) AS b FROM docs WHERE state='read'")
+        marked = self.one("SELECT COUNT(*) AS n FROM docs WHERE label IS NOT NULL AND state != 'removed'")["n"]
+        twins = self.one("SELECT COUNT(*) AS n FROM docs d WHERE d.state='read' AND d.date IS NOT NULL AND d.total IS NOT NULL "
+                         "AND (SELECT COUNT(*) FROM docs x WHERE x.state='read' AND x.date=d.date AND x.total=d.total AND x.id!=d.id) > 0")["n"]
+        return {"files": up["files"], "same_file_again": up["dups"] or 0,
+                "documents": sum(n for s, n in states.items() if s != "removed"),
+                **{s: states.get(s, 0) for s in STATES}, "marked": marked, "possible_duplicates": twins,
+                "dates": [span["a"], span["b"]] if span["a"] else None, "bytes": self.used()}
+
+    def export_csv(self):
+        head = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
+                "currency", "vat", "merchant", "org_number", "card_last4", "invoice_number", "due_date", "payment_ref",
+                "label", "ref", "note", "sha256"]
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(head)
+        for r in self.q(JOIN + "WHERE d.state != 'removed' ORDER BY d.id"):
+            f = json.loads(r["fields"] or "{}")
+            w.writerow([r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
+                        r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",
+                        r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
+                        f.get("org_number") or "", r["card_last4"] or "", f.get("invoice_number") or "",
+                        f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
+                        r["note"] or "", r["sha"]])
+        return out.getvalue().encode("utf-8-sig")
+
+
+BOXES = {}
+
+
+def box(slug):
+    if slug not in BOXES:
+        BOXES[slug] = Box(slug)
+    return BOXES[slug]
