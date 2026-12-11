@@ -260,3 +260,13 @@ def test_an_agent_can_correct_the_vat_rows_and_the_sum_follows():
     assert f["vat"] == 133.03 and f["vat_rates"] == [{"rate": 25, "net": 520.8, "vat": 130.2, "gross": None},
                                                      {"rate": 6, "net": None, "vat": 2.83, "gross": None}]
     assert store.normalise({"total": 10, "vat": 2})["vat_rates"] is None
+
+
+def test_a_name_read_a_letter_off_from_a_logo_takes_its_spelling_from_the_pages_web_address():
+    slip = "Exmpel\nSTORTORGET\nwww.exempel.se\nTel.nr: 010-123 45 67\nDatum: 2026-12-04 14:36\nATT BETALA  78,95"
+    assert fields.extract(slip, TODAY)["merchant"] == "exempel"
+    assert fields.extract(slip.replace("Exmpel", "Cxempel"), TODAY)["merchant"] == "exempel"
+    assert fields.extract(slip.replace("Exmpel", "exempel"), TODAY)["merchant"] == "exempel"  # already right: left as it is
+    assert fields.extract(slip.replace("Exmpel", "Butiken"), TODAY)["merchant"] == "Butiken"  # another name: the address is not it
+    assert fields.extract(slip.replace("Exmpel", "Exmpel Livs"), TODAY)["merchant"] == "Exmpel Livs"  # more than one word: untouched
+    assert fields.extract("Abcd\nwww.abxy.se\nATT BETALA 10,00", TODAY)["merchant"] == "Abcd"  # two letters off a short name: too far

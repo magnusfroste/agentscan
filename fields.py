@@ -246,8 +246,34 @@ def find_merchant(lines, latest):
             continue
         if GENERIC.match(name) or NOT_NAME.match(name) or dates(name, latest) or AMOUNT.search(name):
             continue
-        return name[:80]
+        return by_address(name, lines)[:80]
     return None
+
+
+SITE = re.compile(r"\b(?:www\.)([a-z0-9][a-z0-9-]{2,})\.(?:se|com|nu|net|org|eu|no|dk|fi|de|co\.uk)\b", re.I)
+
+
+def apart(a, b):
+    """How many letters must be changed, added or dropped to turn a into b."""
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        last, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            last, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, last + (x != y))
+    return row[-1]
+
+
+def by_address(name, lines):
+    """A name read from a logo is often a letter off ("Exmpel"). When the page's own web address,
+    printed in plain type, is that close to it, the address has the spelling."""
+    if " " in name:
+        return name
+    for line in lines[:12]:
+        for site in SITE.findall(line):
+            off = apart(name.lower(), site.lower())
+            if 0 < off <= (1 if len(site) < 7 else 2) and len(site) >= 4:
+                return site.lower()
+    return name
 
 
 def extract(text, today=None):
