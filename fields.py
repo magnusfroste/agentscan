@@ -26,6 +26,7 @@ VAT = re.compile(r"moms|\bvat\b|\bmva\b", re.I)
 INCL = re.compile(r"inkl|incl", re.I)
 VAT_ID = re.compile(r"momsreg|vat\s*(?:no|nr|number|reg|id)|\bse\s?\d{10}01\b|org", re.I)
 PERCENT = re.compile(r"\d+(?:[.,]\d+)?\s?%")
+GLUED = re.compile(r"(\d[.,]\d{2})\(?(\d{1,2}\s?%)")  # "409.90 (25%)" read as "409.9025%"
 DUE = re.compile(r"f[oö]rfall|due\s*date|\bdue\b|betalas\s*senast|oss\s*tillhanda|senast\s*betal", re.I)
 DATED = re.compile(r"datum|\bdate\b", re.I)
 GENERIC = re.compile(r"^(?:kvitto|kassakvitto|s[aä]ljkvitto|kortkvitto|receipt|faktura|invoice|kreditfaktura|kopia|copy"
@@ -114,12 +115,31 @@ def find_total(lines):
     return None, None
 
 
+def vat_by_sum(lines, total):
+    """VAT from a table row of three amounts where two add up to the third (net, VAT, gross), when
+    those gross amounts add up to the page's total. The sums say which is which, so a heading the
+    reader got wrong, or none at all, does not matter."""
+    vats, gross = [], []
+    for line in lines:
+        found = amounts(PERCENT.sub(" ", GLUED.sub(r"\1 \2", line)))
+        if len(found) != 3:
+            continue
+        small, net, top = sorted(found)
+        if abs(small + net - top) <= 0.02 and net > 0 and 0.02 <= small / net <= 0.30:
+            vats.append(small)
+            gross.append(top)
+    if total is not None and vats and abs(sum(gross) - total) <= 0.05:
+        return round(sum(vats), 2)
+    return None
+
+
 def find_vat(lines):
     said, other = [], []
     for line in lines:
         m = VAT.search(line)
         if not m or VAT_ID.search(line) or re.search(r"exkl|excl|netto", line, re.I):
             continue
+        line = GLUED.sub(r"\1 \2", line)
         after = amounts(PERCENT.sub(" ", line[m.end():]))
         every = amounts(PERCENT.sub(" ", line))
         value = after[0] if len(after) == 1 else every[0] if len(every) == 1 else None
@@ -169,6 +189,8 @@ def extract(text, today=None):
     out["total"] = total
     out["currency"] = find_currency(lines, total_line)
     out["vat"] = find_vat(lines)
+    if out["vat"] is None:
+        out["vat"] = vat_by_sum(lines, total)
 
     due, stated, plain = None, None, None
     for line in lines:

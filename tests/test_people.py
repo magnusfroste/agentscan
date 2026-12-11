@@ -155,3 +155,20 @@ def test_an_iphone_heic_photo_is_kept_as_heic_and_gets_a_jpeg_picture():
     with open(b.page_path(sha, 1), "rb") as f:
         assert f.read(3) == b"\xff\xd8\xff"  # what people and the reader see is a JPEG made from it
     assert next(r for r in listing(cookie)["rows"] if r["upload"] == out["upload"])["state"] == "read"
+
+
+def test_a_row_opens_a_larger_picture_and_what_was_read():
+    cookie = session()
+    out = json.loads(person_upload("view.jpg", jpeg("to view"), cookie=cookie)[2])
+    settle()
+    doc = out["documents"][0]
+    status, _, body = http("GET", f"/upload/doc/{doc}", key=None, headers=cookie)
+    d = json.loads(body)
+    assert status == 200 and d["state"] == "read" and d["picture"] and d["read_by"] == "fake-eyes"
+    assert d["fields"]["total"] == 135.0 and d["fields"]["card_last4"] == "7129" and "TOTALT" in d["text"]
+    status, headers, big = http("GET", f"/upload/picture/{doc}", key=None, headers=cookie)
+    assert status == 200 and big[:3] == b"\xff\xd8\xff" and headers["Cache-Control"].startswith("private")
+    assert http("GET", f"/upload/doc/{doc}", key=None)[0] == 401
+    other = session("beta")  # another box's link sees nothing of this one
+    assert http("GET", f"/upload/doc/{doc}", key=None, headers=other)[0] == 404
+    assert http("GET", f"/upload/picture/{doc}", key=None, headers=other)[0] == 404

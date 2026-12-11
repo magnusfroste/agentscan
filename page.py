@@ -26,6 +26,12 @@ TEXT = {
         "s_queued": "Läser…", "s_unreadable": "Svårläst – fota om kvittot", "s_failed": "Kunde inte läsas",
         "s_stored": "Sparad", "s_duplicate": "Samma fil finns redan", "s_page": "sida", "s_nototal": "inget belopp hittat",
         "home": "Hit skannar man kvitton och fakturor. Öppna den personliga länk du har fått.",
+        "close": "Stäng", "all_text": "All text på sidan", "read_by": "Läst av", "check": "Stämmer det inte? Rätta inget här: den som stämmer av ser bilden och rättar.",
+        "f_date": "Datum", "f_total": "Belopp", "f_vat": "Varav moms", "f_merchant": "Motpart", "f_org_number": "Org.nr",
+        "f_card_last4": "Kort", "f_payment_method": "Betalsätt", "f_kind": "Typ", "f_invoice_number": "Nummer",
+        "f_due_date": "Förfaller", "f_payment_ref": "Betalreferens",
+        "v_card": "kort", "v_cash": "kontant", "v_swish": "Swish", "v_invoice": "faktura", "v_other": "annat",
+        "v_receipt": "kvitto", "v_credit_note": "kreditfaktura", "v_statement": "kontoutdrag",
         "remove": "Ta bort", "confirm": "Ta bort filen? Den raderas.", "empty": "Inget uppladdat ännu.",
         "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
     },
@@ -48,6 +54,12 @@ TEXT = {
         "s_queued": "Reading…", "s_unreadable": "Hard to read – photograph it again", "s_failed": "Could not be read",
         "s_stored": "Stored", "s_duplicate": "The same file is already here", "s_page": "page", "s_nototal": "no total found",
         "home": "This is where receipts and invoices are scanned in. Open the personal link you were given.",
+        "close": "Close", "all_text": "All text on the page", "read_by": "Read by", "check": "Not right? Nothing to fix here: whoever reconciles sees the picture and corrects it.",
+        "f_date": "Date", "f_total": "Total", "f_vat": "Of which VAT", "f_merchant": "Merchant", "f_org_number": "Org. number",
+        "f_card_last4": "Card", "f_payment_method": "Paid by", "f_kind": "Kind", "f_invoice_number": "Number",
+        "f_due_date": "Due", "f_payment_ref": "Payment reference",
+        "v_card": "card", "v_cash": "cash", "v_swish": "Swish", "v_invoice": "invoice", "v_other": "other",
+        "v_receipt": "receipt", "v_credit_note": "credit note", "v_statement": "statement",
         "remove": "Remove", "confirm": "Remove the file? It is deleted.", "empty": "Nothing uploaded yet.",
         "expired": "Open your personal link again", "expired_text": "This page is only reached with the link you were given. Open it once more.",
     },
@@ -82,7 +94,13 @@ def upload_page(box, lang):
 <p id="counts"></p>
 <ul id="list"></ul>
 <details><summary>{html.escape(t["tips"])}</summary><ul class="tips">{tips}</ul></details>
-</main><script src="/static/app.js"></script></body></html>""".encode()
+</main>
+<dialog id="view" aria-labelledby="view-name">
+<div class="bar"><span id="view-name"></span><button id="view-close" type="button">{html.escape(t["close"])}</button></div>
+<div class="sheet"><img id="view-img" alt=""><div class="side">
+<p id="view-state"></p><dl id="view-facts"></dl><p class="hint" id="view-hint">{html.escape(t["check"])}</p>
+<details><summary>{html.escape(t["all_text"])}</summary><pre id="view-text"></pre></details>
+</div></div></dialog><script src="/static/app.js"></script></body></html>""".encode()
 
 
 def message_page(lang, title, text):
@@ -118,6 +136,27 @@ h1{font-size:1.5rem;line-height:1.2;margin:.5rem 0 .25rem}
 #list .failed .what{color:var(--bad)}
 #list button{border:0;background:none;color:var(--muted);font:inherit;font-size:.85rem;padding:.6rem .4rem;cursor:pointer;text-decoration:underline}
 #list .empty{display:block;color:var(--muted);text-align:center;padding:1.25rem}
+#list li.open{cursor:pointer}
+#list li.open:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+dialog{border:0;padding:0;margin:0;width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;background:var(--bg);color:var(--fg)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+.bar{position:sticky;top:0;z-index:1;display:flex;gap:.75rem;align-items:center;justify-content:space-between;padding:.6rem 1rem;background:var(--bg);border-bottom:1px solid var(--line)}
+#view-name{font-size:.9rem;color:var(--muted);overflow-wrap:anywhere}
+#view-close{border:1px solid var(--line);background:var(--card);color:var(--fg);font:inherit;font-weight:600;padding:.5rem .9rem;border-radius:.6rem;cursor:pointer;flex:none}
+.sheet{display:grid;gap:1rem;padding:1rem;max-width:64rem;margin:0 auto}
+#view-img{width:100%;height:auto;border-radius:.6rem;border:1px solid var(--line);background:var(--card)}
+#view-state{margin:0 0 .5rem;font-weight:600;color:var(--warn)}
+#view-state.failed{color:var(--bad)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.35rem 1rem;margin:0}
+dt{color:var(--muted)}
+dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+dd.missing{color:var(--warn)}
+dd.quiet{color:var(--muted);font-size:.85rem}
+.hint{color:var(--muted);font-size:.85rem;margin:1rem 0 0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.75rem;margin:.5rem 0 0}
+.side details{margin-top:1rem}
+@media (min-width:52rem){.sheet{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:start}.side{position:sticky;top:4.5rem}}
+[hidden]{display:none!important}
 details{margin-top:2rem;color:var(--muted)}
 summary{cursor:pointer;font-weight:600;color:var(--fg)}
 .tips{padding-left:1.2rem}
@@ -171,9 +210,15 @@ JS = r"""(function () {
       mid.appendChild(el('div', 'what', what(r)));
       mid.appendChild(el('div', 'name', r.name + (r.pages > 1 ? ' · ' + T.s_page + ' ' + r.page + '/' + r.pages : '')));
       li.appendChild(pic); li.appendChild(mid);
+      if (r.doc) {
+        li.classList.add('open'); li.tabIndex = 0; li.setAttribute('role', 'button');
+        li.addEventListener('click', function () { show(r.doc); });
+        li.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); show(r.doc); } });
+      }
       if (r.mine && (r.page === 1 || !r.doc)) {
         var b = el('button', null, T.remove); b.type = 'button';
-        b.addEventListener('click', function () {
+        b.addEventListener('click', function (e) {
+          e.stopPropagation();
           if (!confirm(T.confirm)) return;
           fetch('/upload/remove?id=' + r.upload, { method: 'POST', headers: HEAD, credentials: 'same-origin' }).then(refresh);
         });
@@ -184,6 +229,37 @@ JS = r"""(function () {
     clearTimeout(timer);
     if (c.queued) timer = setTimeout(refresh, 2000);
   }
+  var ORDER = ['merchant', 'date', 'total', 'vat', 'payment_method', 'card_last4', 'org_number', 'kind', 'invoice_number', 'due_date', 'payment_ref'];
+  function value(k, f) {
+    if (k === 'total' || k === 'vat') return money(f[k], k === 'total' || f.currency ? f.currency : null);
+    if (k === 'card_last4') return '•••• ' + f[k];
+    if (k === 'payment_method' || k === 'kind') return T['v_' + f[k]] || f[k];
+    return f[k];
+  }
+  function show(id) {
+    fetch('/upload/doc/' + id, { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+      if (!d) return;
+      $('view-name').textContent = d.name + (d.pages > 1 ? ' · ' + T.s_page + ' ' + d.page + '/' + d.pages : '');
+      var img = $('view-img');
+      if (d.picture) { img.src = '/upload/picture/' + d.doc; img.hidden = false; } else { img.removeAttribute('src'); img.hidden = true; }
+      var st = $('view-state'); st.className = d.state;
+      st.textContent = d.state === 'read' ? '' : (d.state === 'failed' ? T.s_failed : T['s_' + d.state] || d.state);
+      st.hidden = !st.textContent;
+      var dl = $('view-facts'); dl.textContent = '';
+      ORDER.forEach(function (k) {
+        if (d.fields[k] == null) return;
+        dl.appendChild(el('dt', null, T['f_' + k])); dl.appendChild(el('dd', null, value(k, d.fields)));
+      });
+      if (d.state === 'read' && d.fields.total == null) { dl.appendChild(el('dt', null, T.f_total)); dl.appendChild(el('dd', 'missing', T.s_nototal)); }
+      if (d.read_by) { dl.appendChild(el('dt', null, T.read_by)); dl.appendChild(el('dd', 'quiet', d.read_by)); }
+      $('view-hint').hidden = d.state !== 'read';
+      $('view-text').textContent = d.text; $('view-text').parentNode.hidden = !d.text; $('view-text').parentNode.open = false;
+      var v = $('view'); if (!v.open) v.showModal(); v.scrollTop = 0;
+    });
+  }
+  $('view-close').addEventListener('click', function () { $('view').close(); });
+  $('view').addEventListener('click', function (e) { if (e.target === $('view')) $('view').close(); });
+
   function refresh() {
     fetch('/upload/list', { credentials: 'same-origin' }).then(function (r) {
       if (r.status === 401) { location.reload(); return null; }

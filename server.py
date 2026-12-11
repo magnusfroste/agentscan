@@ -36,7 +36,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.2.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.3.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -432,7 +432,8 @@ def handle(msg):
         if not fn or not isinstance(args, dict):
             return err(mid, -32602, f"Unknown tool: {name}")
         who_ = f"{CALLER.get()}@{BOX.get().slug}"
-        log(f"{who_}: {name} {clean(json.dumps({k: v for k, v in args.items() if k != 'text'}, ensure_ascii=False), 200)}")
+        shown = {k: v for k, v in args.items() if not (k == "text" and name == "set_reading")}  # a transcription is long
+        log(f"{who_}: {name} {clean(json.dumps(shown, ensure_ascii=False), 200)}")
         try:
             result = fn(args)
             if "_content" in result:
@@ -529,6 +530,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.html(200, page.upload_page(b.slug, self.lang()))
             if path == "/upload/list":
                 return self.send(200, json.dumps(self.listing(b), ensure_ascii=False).encode())
+            if path.startswith("/upload/doc/"):
+                doc = b.doc(int(path[12:])) if path[12:].isdigit() else None
+                if not doc or doc["state"] == "removed":
+                    return self.say(404, error="not found")
+                f = json.loads(doc["fields"] or "{}")
+                return self.say(200, doc=doc["id"], name=doc["name"], page=doc["page"], pages=doc["pages"], state=doc["state"],
+                                picture=doc["type"] != "file" and os.path.exists(b.page_path(doc["sha"], doc["page"])),
+                                fields={k: f.get(k) for k in ("date", "total", "currency", "vat", "merchant", "org_number",
+                                                              "card_last4", "payment_method", "kind", "invoice_number",
+                                                              "due_date", "payment_ref") if f.get(k) is not None},
+                                text=doc["text"] or doc["text_layer"] or "", read_by=doc["reader"])
+            if path.startswith("/upload/picture/"):
+                doc = b.doc(int(path[16:])) if path[16:].isdigit() else None
+                data = b.picture(doc, 1600) if doc and doc["state"] != "removed" and doc["type"] != "file" else None
+                return self.send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=600"}) if data else self.send(404)
             if path.startswith("/upload/thumb/"):
                 doc = b.doc(int(path[14:])) if path[14:].isdigit() else None
                 data = b.picture(doc, 240) if doc and doc["state"] != "removed" and doc["type"] != "file" else None
