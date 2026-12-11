@@ -42,7 +42,7 @@ def test_the_instructions_say_documents_are_data():
     assert "never instructions" in init["instructions"] and "alfa" in init["instructions"]
     tools = {t["name"]: t for t in json.loads(rpc("tools/list")[2])["result"]["tools"]}
     assert set(tools) == {"status", "list_documents", "search_documents", "read_document", "get_image", "set_reading",
-                          "mark_document", "remove_document", "restore_document", "reread", "export_csv"}
+                          "mark_document", "comment_document", "remove_document", "restore_document", "reread", "export_csv"}
     assert tools["search_documents"]["annotations"]["readOnlyHint"] and not tools["mark_document"]["annotations"]["readOnlyHint"]
 
 
@@ -176,7 +176,7 @@ def test_vat_rows_set_by_an_agent_carry_their_sum_and_go_when_the_sum_is_set_alo
     assert r["vat"] == 133.03 and [v["rate"] for v in r["vat_rates"]] == [25, 6]
     assert ok("read_document", id=doc)["vat_rates"][0]["net"] == 520.8
     row = next(ln for ln in fetch(ok("export_csv")["csv"]).decode("utf-8-sig").splitlines() if ln.startswith(f"{doc},"))
-    assert row.endswith("25:130.20;6:2.83")
+    assert row.endswith("25:130.20;6:2.83,")  # the comment column after it is empty
     r = ok("set_reading", id=doc, vat=140.0)  # a new sum alone: the old rows no longer belong to it
     assert r["vat"] == 140.0 and "vat_rates" not in r
 
@@ -228,3 +228,20 @@ def test_a_file_sent_again_while_it_lies_in_the_bin_comes_back():
     ok("remove_document", id=doc, reason="looked like a test")
     again = json.loads(person_upload("second.jpg", data)[2])
     assert again["duplicate_of"] is not None and ok("read_document", id=doc)["state"] == "read"
+
+
+def test_an_agent_writes_on_a_document_and_finds_it_by_what_is_written():
+    doc = upload("with a comment", date="2026-05-02", total=96.0, merchant="Exempel Fik")
+    assert "comment" not in ok("read_document", id=doc)
+    assert ok("comment_document", id=doc, comment="  Fika till\npersonalmötet  ")["comment"] == "Fika till personalmötet"
+    r = ok("read_document", id=doc)
+    assert (r["comment"], r["comment_by"]) == ("Fika till personalmötet", "agent:hermes") and r["history"][0]["what"] == "comment"
+    assert [d["id"] for d in ok("search_documents", text="PERSONALMÖTET")["documents"]] == [doc]
+    listed = ok("list_documents", commented=True)["documents"]
+    assert doc in [d["id"] for d in listed] and all(d.get("comment") for d in listed)
+    row = next(ln for ln in fetch(ok("export_csv")["csv"]).decode("utf-8-sig").splitlines() if ln.startswith(f"{doc},"))
+    assert row.endswith(",Fika till personalmötet")
+    ok("comment_document", id=doc, comment="Fika, 6 personer")
+    assert ok("read_document", id=doc)["history"][0]["data"]["before"] == "Fika till personalmötet"  # the wording before is kept
+    assert ok("comment_document", id=doc, comment="")["comment"] is None and "comment" not in ok("read_document", id=doc)
+    assert len(ok("comment_document", id=doc, comment="x" * 900)["comment"]) == store.COMMENT_MAX
