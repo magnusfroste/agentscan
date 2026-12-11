@@ -140,7 +140,7 @@ def read_one(box, doc):
     try:
         path = box.derive(doc)
     except Exception as e:  # a picture Pillow or poppler cannot open
-        box.run("UPDATE docs SET state='failed', error=? WHERE id=?", (f"Could not open the file ({type(e).__name__}).", doc["id"]))
+        box.run("UPDATE docs SET state='failed', error=? WHERE id=? AND state='queued'", (f"Could not open the file ({type(e).__name__}).", doc["id"]))
         return "failed"
     doc = box.doc(doc["id"])  # with the text layer derive() just read
     found, broke = None, None
@@ -163,7 +163,7 @@ def read_one(box, doc):
                 attempts = doc["attempts"] + 1
                 detail = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
                 if attempts >= ATTEMPTS:
-                    box.run("UPDATE docs SET state='failed', attempts=?, error=? WHERE id=?",
+                    box.run("UPDATE docs SET state='failed', attempts=?, error=? WHERE id=? AND state='queued'",
                             (attempts, f"The reader failed {attempts} times ({detail}).", doc["id"]))
                     return "failed"
                 box.run("UPDATE docs SET attempts=?, error=? WHERE id=?", (attempts, f"The reader failed ({detail}); trying again.", doc["id"]))
@@ -173,9 +173,9 @@ def read_one(box, doc):
         state, _ = box.save_reading(doc["id"], found[0], found[1], found[2])
         return state
     if broke:
-        box.run("UPDATE docs SET state='failed', error=? WHERE id=?", (f"The built-in reader failed ({broke}).", doc["id"]))
+        box.run("UPDATE docs SET state='failed', error=? WHERE id=? AND state='queued'", (f"The built-in reader failed ({broke}).", doc["id"]))
         return "failed"
-    box.run("UPDATE docs SET state='stored' WHERE id=?", (doc["id"],))
+    box.run("UPDATE docs SET state='stored' WHERE id=? AND state='queued'", (doc["id"],))
     return "stored"
 
 
@@ -195,7 +195,7 @@ def run(log):
                     log(f"{box.slug}: document {doc['id']} {state}")
                 except Exception as e:  # never let one page stop the reader
                     log(f"{box.slug}: document {doc['id']} could not be handled: {type(e).__name__}")
-                    box.run("UPDATE docs SET state='failed', error=? WHERE id=?", ("Internal error in the reader.", doc["id"]))
+                    box.run("UPDATE docs SET state='failed', error=? WHERE id=? AND state='queued'", ("Internal error in the reader.", doc["id"]))
         if not busy:
             wake.wait(5)
             wake.clear()

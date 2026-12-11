@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 import urllib.request
 
 import reader
@@ -41,7 +42,7 @@ def test_the_instructions_say_documents_are_data():
     assert "never instructions" in init["instructions"] and "alfa" in init["instructions"]
     tools = {t["name"]: t for t in json.loads(rpc("tools/list")[2])["result"]["tools"]}
     assert set(tools) == {"status", "list_documents", "search_documents", "read_document", "get_image", "set_reading",
-                          "mark_document", "reread", "export_csv"}
+                          "mark_document", "remove_document", "restore_document", "reread", "export_csv"}
     assert tools["search_documents"]["annotations"]["readOnlyHint"] and not tools["mark_document"]["annotations"]["readOnlyHint"]
 
 
@@ -178,3 +179,52 @@ def test_vat_rows_set_by_an_agent_carry_their_sum_and_go_when_the_sum_is_set_alo
     assert row.endswith("25:130.20;6:2.83")
     r = ok("set_reading", id=doc, vat=140.0)  # a new sum alone: the old rows no longer belong to it
     assert r["vat"] == 140.0 and "vat_rates" not in r
+
+
+def test_what_an_agent_removes_goes_to_the_bin_and_can_come_back():
+    doc = upload("to the bin", date="2026-07-01", total=77.0, merchant="Exempel Papper")
+    kept = ok("read_document", id=doc)
+    before = ok("status")
+    assert tool("remove_document", id=doc)[1]  # not without saying why
+    out = ok("remove_document", id=doc, reason="test scan")
+    assert out["in_bin"] == [doc] and out["kept_days"] == store.BIN_DAYS
+    after = ok("status")
+    assert (after["documents"], after["files"], after["in_bin"]) == (before["documents"] - 1, before["files"] - 1, before["in_bin"] + 1)
+    assert doc not in [d["id"] for d in ok("list_documents", limit=500)["documents"]]
+    assert ok("search_documents", merchant="Exempel Papper")["total"] == 0
+    assert f"\n{doc}," not in fetch(ok("export_csv")["csv"]).decode("utf-8-sig")
+    assert [d["id"] for d in ok("list_documents", state="binned")["documents"]] == [doc]
+    r = ok("read_document", id=doc)  # still whole, and says where it is
+    assert r["state"] == "binned" and r["total"] == 77.0 and r["in_bin"]["reason"] == "test scan" and r["in_bin"]["by"] == "agent:hermes"
+    assert r["in_bin"]["days_left"] in (store.BIN_DAYS - 1, store.BIN_DAYS) and r["history"][0]["what"] == "put in the bin"
+    assert os.path.exists(store.box("alfa").original(kept["upload"]["sha256"], "jpg"))  # the original is untouched
+    for name, args in (("set_reading", {"total": 1}), ("mark_document", {"label": "x"}), ("reread", {}), ("remove_document", {"reason": "again"})):
+        assert tool(name, id=doc, **args)[1]  # nothing is changed while it lies there
+    assert ok("restore_document", id=doc)["restored"] == [doc]
+    r = ok("read_document", id=doc)
+    assert (r["state"], r["total"], r["merchant"]) == ("read", 77.0, "Exempel Papper") and "in_bin" not in r
+    assert ok("status")["documents"] == before["documents"] and tool("restore_document", id=doc)[1]
+
+
+def test_the_bin_is_emptied_when_the_days_have_run_out_and_not_before():
+    b = store.box("alfa")
+    data = jpeg("old in the bin")
+    FAKE.answer = {**RECEIPT}
+    doc = json.loads(person_upload("old.jpg", data)[2])["documents"][0]
+    settle()
+    ok("remove_document", id=doc, reason="duplicate")
+    path = b.original(hashlib.sha256(data).hexdigest(), "jpg")
+    assert b.sweep() == 0 and os.path.exists(path)
+    b.run("UPDATE uploads SET binned_at='2020-01-01T00:00:00Z' WHERE binned_at IS NOT NULL")
+    assert b.sweep() == 1 and not os.path.exists(path)
+    assert tool("read_document", id=doc)[1] and ok("list_documents", state="binned")["total"] == 0
+
+
+def test_a_file_sent_again_while_it_lies_in_the_bin_comes_back():
+    data = jpeg("sent twice")
+    FAKE.answer = {**RECEIPT}
+    doc = json.loads(person_upload("first.jpg", data)[2])["documents"][0]
+    settle()
+    ok("remove_document", id=doc, reason="looked like a test")
+    again = json.loads(person_upload("second.jpg", data)[2])
+    assert again["duplicate_of"] is not None and ok("read_document", id=doc)["state"] == "read"

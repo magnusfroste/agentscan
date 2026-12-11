@@ -21,7 +21,7 @@ The agent works from text. 500 pictures never pass through a chat, and each page
 
 **What was read is derived.** A JPEG per page, the page's text, and the fields (date, total, VAT, merchant, card digits, invoice number). Each reading says who made it, an agent can correct it, and the reading before is kept in the history. All of it can be made again from the originals.
 
-Nothing an agent can do deletes a file. A person can take back their own upload (the wrong photo); the file is then deleted and a row says so.
+An agent cannot delete a file outright. What it removes (a test scan, the same receipt twice) goes to the bin: out of every list, sum and search, but kept whole with everything read from it for 30 days (`BIN_DAYS`), then deleted. Until then the agent, or anyone with the box's link, can bring it back; the upload page shows the bin, who removed what, and why. A person can take back their own upload (the wrong photo); that file is deleted at once and a row says so.
 
 **Duplicates are information.** The same file twice is said on the upload page and stored once. Two photos of one purchase are both kept and show up under `possible_duplicates`; the agent decides.
 
@@ -90,6 +90,8 @@ Give the service two cores and 2 GB of memory if it is to read phone photos; it 
 | `get_image` | The page's picture, as an image |
 | `set_reading` | Correct or fill in fields; the earlier reading goes to the history |
 | `mark_document` | What the agent decided: a label, a reference (the bank line, the voucher), a note |
+| `remove_document` | Put a file in the bin, with a reason; deleted after 30 days |
+| `restore_document` | Bring a file back from the bin as it was |
 | `reread` | Send one page, or all failed ones, through the reader again |
 | `export_csv` | A link to the whole index as CSV |
 
