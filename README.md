@@ -50,6 +50,8 @@ On AgentHotel, deploy it as a Git app: this repository, port 8000, health check 
 
 The link sets a session cookie for 30 days and takes the code out of the address bar. The page has two buttons, *Choose files* and *Photograph a receipt*, and a list of what is in the box with what was read from each page. A hard-to-read receipt says so at once, while the paper is still on the table.
 
+Tap a row to see the page larger next to everything that was read from it: a visual check, nothing to fill in.
+
 It takes JPEG, PNG, HEIC, WEBP, TIFF and PDF, and bank exports (csv, xlsx, txt, sie), which are kept for the agent and not read. What a file is, is decided by its first bytes, not its name. Swedish or English, after the browser.
 
 An agent can upload too, with its key:

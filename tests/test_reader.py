@@ -88,8 +88,34 @@ def test_the_total_is_never_guessed():
     f = fields.extract("Exempel Livs\nTotalt 200,00\nKontant mottaget 500,00\nTillbaka 300,00\nMoms 12% 10,71\nMoms 25% 20,00", TODAY)
     assert f["total"] == 200.0 and f["vat"] == 30.71  # not the cash handed over; two VAT rates add up
     f = fields.extract("Exempel AB\nNetto  Moms  Brutto\n349,60  87,40  437,00\nSumma 437,00", TODAY)
-    assert f["total"] == 437.0 and f["vat"] is None  # which of three amounts is the VAT is not guessed
+    assert f["total"] == 437.0 and f["vat"] == 87.4  # net + VAT = gross = the total: the sums say which is which
+    f = fields.extract("Exempel AB\nMoms  Netto  Brutto\n87,40  300,00  437,00\nSumma 437,00", TODAY)
+    assert f["vat"] is None  # three amounts that do not add up: which one is the VAT is not guessed
     assert fields.extract("Exempel\nDatum 2031-01-01\nTotalt 10,00", TODAY)["date"] is None  # not a day that has not been
+
+
+def test_vat_in_a_table_is_found_by_the_sums_not_the_heading():
+    slip = """EXEMPEL SPORT
+Storgatan 40 Tel: 08-123 456 78
+112 33 Exempelstad Momsnr: 556100-0001
+Kvitto 99722 2026-10-20 19:07
+Skor A  1 000.00
+Rabatt: SEK 999.00 (50% av 1 999.00)
+Skor B  1 049.50
+Totalt (2 Artiklar)  2049.50
+Kort:  2 049.50
+MASTERCARD Contactless
+***********7947-0
+KÖP  SEK  2049,50
+Underlag  Moins  Summa
+1639.60  409.90(25%)  2049.50"""
+    f = fields.extract(slip, TODAY)  # as the OCR gave it from a real receipt: "Moms" read as "Moins"
+    assert (f["total"], f["vat"], f["date"], f["card_last4"]) == (2049.5, 409.9, "2026-10-20", "7947")
+    assert (f["merchant"], f["org_number"], f["payment_method"]) == ("EXEMPEL SPORT", "556100-0001", "card")
+    two = fields.extract("Exempel Livs\nTotalt 300,00\n12%  89,29  10,71  100,00\n25%  160,00  40,00  200,00", TODAY)
+    assert two["vat"] == 50.71  # one row per rate
+    assert fields.extract(slip.replace("409.90(25%)", "409.9025%"), TODAY)["vat"] == 409.9  # amount and rate run together
+    assert fields.extract("Exempel\nTotalt 500,00\n1639.60  409.90  2049.50", TODAY)["vat"] is None  # not this page's total
 
 
 # --- the eyes -------------------------------------------------------------------------------------
