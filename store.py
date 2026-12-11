@@ -19,7 +19,11 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import tempfile
 import threading
+import time
+import unicodedata
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -207,6 +211,7 @@ class Box:
         for left in os.listdir(self.tmp):  # an upload cut off by a restart
             os.remove(os.path.join(self.tmp, left))
         self.lock = threading.RLock()
+        self.archiving = threading.Lock()  # one archive at a time: each is a second copy of the period on disk
         self.db = sqlite3.connect(os.path.join(self.dir, "index.sqlite"), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -541,22 +546,160 @@ class Box:
                                 "ORDER BY n DESC, sum DESC LIMIT ?", (limit,))]
 
     def export_csv(self):
-        head = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
-                "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "invoice_number", "due_date", "payment_ref",
-                "label", "ref", "note", "sha256", "vat_rates", "comment"]
         out = io.StringIO()
         w = csv.writer(out)
-        w.writerow(head)
+        w.writerow(CSV_HEAD)
         for r in self.q(JOIN + f"WHERE d.state NOT IN {GONE} ORDER BY d.id"):
-            f = json.loads(r["fields"] or "{}")
-            w.writerow([r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
-                        r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",
-                        r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
-                        f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
-                        f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
-                        r["note"] or "", r["sha"],
-                        ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or []), r["comment"] or ""])
+            w.writerow(csv_row(r))
         return out.getvalue().encode("utf-8-sig")
+
+    # --- the archive: a period of the ledger as one file to keep elsewhere --------------------
+    def years(self):
+        """The years the box has documents from, by the date on them, newest first."""
+        return [r["y"] for r in self.q("SELECT DISTINCT substr(date, 1, 4) AS y FROM docs WHERE date IS NOT NULL "
+                                       f"AND state NOT IN {GONE} ORDER BY y DESC")]
+
+    def archive_files(self, first=None, last=None):
+        """The files an archive of the period holds, oldest first: (the pages' rows, name in the
+        archive). A file belongs to the period when a page of it is dated in it. A file with no
+        date on any page belongs by the day it was uploaded, and lies in its own folder."""
+        files = {}
+        for r in self.q(JOIN + f"WHERE d.state NOT IN {GONE} ORDER BY d.id"):
+            files.setdefault(r["upload_id"], []).append(r)
+        out = []
+        for pages in files.values():
+            dates = [r["date"] for r in pages if r["date"]]
+            if not any((not first or first <= d) and (not last or d <= last) for d in dates or [pages[0]["uploaded_at"][:10]]):
+                continue
+            one = pages[0]
+            if dates:
+                who = next((r["merchant"] for r in pages if r["merchant"]), None)
+                name = f"originals/{one['id']:05d}_{min(dates)}_{plain(who or os.path.splitext(one['name'])[0])}.{one['ext']}"
+            else:
+                name = f"undated/{one['id']:05d}_{plain(os.path.splitext(one['name'])[0])}.{one['ext']}"
+            out.append((pages, name))
+        return out
+
+    def archive(self, first=None, last=None):
+        """Write the period as a zip and return its path and what it holds. In it: every original
+        as it came, the register (the CSV, with where each file lies), the text read from each
+        page, the history of every document, and SHA256SUMS over all of it, so that anyone can
+        show years later that nothing was changed. The caller removes the file."""
+        files = self.archive_files(first, last)
+        label = f"{first or 'start'}_{last or 'end'}" if first or last else "all"
+        if first and last and first[:4] == last[:4] and first[4:] == "-01-01" and last[4:] == "-12-31":
+            label = first[:4]
+        root = f"agentscan-{self.slug}-{label}"
+        fd, path = tempfile.mkstemp(dir=self.tmp, suffix=".zip")
+        os.close(fd)
+        sums, problems = [], []
+        stamp = datetime.now(timezone.utc).timetuple()[:6]
+
+        def put(name, data):
+            info = zipfile.ZipInfo(f"{root}/{name}", date_time=stamp)
+            info.compress_type, info.external_attr = zipfile.ZIP_DEFLATED, 0o644 << 16
+            zf.writestr(info, data)
+            sums.append((hashlib.sha256(data).hexdigest(), name))
+
+        try:
+            with zipfile.ZipFile(path, "w", allowZip64=True) as zf:
+                reg, hist = io.StringIO(), io.StringIO()
+                register, history = csv.writer(reg), csv.writer(hist)
+                register.writerow(CSV_HEAD + ["archive_file"])
+                history.writerow(["id", "at", "by", "what", "data"])
+                documents = 0
+                for pages, name in files:
+                    one = pages[0]
+                    info = zipfile.ZipInfo(f"{root}/{name}", date_time=time.strptime(one["uploaded_at"], "%Y-%m-%dT%H:%M:%SZ")[:6])
+                    info.compress_type, info.external_attr = zipfile.ZIP_STORED, 0o644 << 16  # photos and PDFs are packed already
+                    h = hashlib.sha256()
+                    try:
+                        with open(self.original(one["sha"], one["ext"]), "rb") as src, zf.open(info, "w", force_zip64=True) as dst:
+                            for chunk in iter(lambda: src.read(1 << 20), b""):
+                                h.update(chunk)
+                                dst.write(chunk)
+                    except FileNotFoundError:
+                        problems.append(f"{name}: the original is missing from the box")
+                        name = ""
+                    else:
+                        sums.append((h.hexdigest(), name))
+                        if h.hexdigest() != one["sha"]:
+                            problems.append(f"{name}: differs from the file that was uploaded (sha256 {one['sha']})")
+                    for r in pages:
+                        documents += 1
+                        register.writerow(csv_row(r) + [name])
+                        if r["text"] or r["text_layer"]:
+                            put(f"text/{r['id']:05d}.txt", (r["text"] or r["text_layer"]).encode())
+                        for e in self.q("SELECT * FROM history WHERE doc_id=? ORDER BY id", (r["id"],)):
+                            history.writerow([r["id"], e["at"], e["by"], e["what"], e["data"] or ""])
+                put("register.csv", reg.getvalue().encode("utf-8-sig"))
+                put("history.csv", hist.getvalue().encode("utf-8-sig"))
+                facts = {"box": self.slug, "first": first, "last": last, "made": now(), "files": len(files),
+                         "documents": documents, "problems": problems}
+                put("README.txt", archive_note(facts).encode())
+                zf.writestr(zipfile.ZipInfo(f"{root}/SHA256SUMS", date_time=stamp),
+                            "".join(f"{digest}  {name}\n" for digest, name in sorted(sums, key=lambda x: x[1])),
+                            compress_type=zipfile.ZIP_DEFLATED)
+        except BaseException:
+            os.remove(path)
+            raise
+        return path, {**facts, "name": root + ".zip"}
+
+
+CSV_HEAD = ["id", "upload", "page", "pages", "file", "uploaded_at", "taken_at", "state", "kind", "date", "total",
+            "currency", "vat", "merchant", "org_number", "card_last4", "payment_method", "invoice_number", "due_date", "payment_ref",
+            "label", "ref", "note", "sha256", "vat_rates", "comment"]
+
+
+def csv_row(r):
+    f = json.loads(r["fields"] or "{}")
+    return [r["id"], r["upload_id"], r["page"], r["pages"], r["name"], r["uploaded_at"], r["taken_at"] or "",
+            r["state"], r["kind"] or "", r["date"] or "", "" if r["total"] is None else f"{r['total']:.2f}",
+            r["currency"] or "", "" if f.get("vat") is None else f"{f['vat']:.2f}", r["merchant"] or "",
+            f.get("org_number") or "", r["card_last4"] or "", f.get("payment_method") or "", f.get("invoice_number") or "",
+            f.get("due_date") or "", f.get("payment_ref") or "", r["label"] or "", r["ref"] or "",
+            r["note"] or "", r["sha"],
+            ";".join(f"{v['rate']}:{v['vat']:.2f}" for v in f.get("vat_rates") or []), r["comment"] or ""]
+
+
+def plain(text, most=40):
+    """A name any system can hold years from now: a-z, 0-9 and hyphens."""
+    text = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:most].strip("-") or "file"
+
+
+def archive_note(f):
+    span = f"{f['first'] or 'the start'} to {f['last'] or 'the end'}" if f["first"] or f["last"] else "everything"
+    lines = [
+        f"AgentScan archive of box '{f['box']}': {span}",
+        f"Made {f['made']}. {f['files']} files, {f['documents']} documents (one document is one page).",
+        "",
+        "originals/     every file exactly as it was uploaded, named <id>_<date>_<from whom>",
+        "undated/       files where no date was found on any page; they are here by the day they were uploaded",
+        "register.csv   one row per document: id, date, total, VAT, from whom, comment, mark, reference,",
+        "               the file's SHA-256 and where the file lies in this archive",
+        "text/          the text read from each page, by document id",
+        "history.csv    who read, corrected, commented and marked each document, and when",
+        "SHA256SUMS     the checksum of every file here",
+        "",
+        "The id is the document's number in the ledger. It is never reused, and it is what a voucher or a",
+        "bank line refers to. The time on each original here is when it was uploaded.",
+        "",
+        "To check that nothing has changed since the archive was made, in this folder:",
+        "    sha256sum -c SHA256SUMS          (Linux)",
+        "    shasum -a 256 -c SHA256SUMS      (macOS)",
+        "",
+        "SVENSKA",
+        "Arkiv från AgentScan. originals/ är varje fil precis som den laddades upp. undated/ är filer där",
+        "inget datum hittades. register.csv har en rad per dokument: id, datum, belopp, moms, motpart,",
+        "kommentar, märkning, hänvisning, filens kontrollsumma och var filen ligger här. text/ är texten som",
+        "lästes från varje sida. history.csv är vem som läste, rättade, kommenterade och märkte, och när.",
+        "Id:t är dokumentets nummer i liggaren: det återanvänds aldrig, och det är det ett verifikat eller en",
+        "bankrad hänvisar till. SHA256SUMS visar att inget har ändrats sedan arkivet gjordes.",
+    ]
+    if f["problems"]:
+        lines += ["", "PROBLEMS FOUND WHEN THE ARCHIVE WAS MADE"] + [f"  {p}" for p in f["problems"]]
+    return "\n".join(lines) + "\n"
 
 
 BOXES = {}

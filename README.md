@@ -25,6 +25,25 @@ An agent cannot delete a file outright. What it removes (a test scan, the same r
 
 **Duplicates are information.** The same file twice is said on the upload page and stored once. Two photos of one purchase are both kept and show up under `possible_duplicates`; the agent decides.
 
+## The ledger, and the archive
+
+The box is the ledger for its receipts and invoices. Every document has an id that is never reused and the SHA-256 of its original, and everything about it stays in one place: the file as it came, the reading, the comment, the agent's marks and the history. An agent refers to a document by its id (the id on the voucher, the voucher back in `mark_document`) and keeps no archive of its own: no copies, no inbox folder, no manifest. The service says so itself, in the server instructions, in `status` and in the tool descriptions, so an agent that connects does not have to be told.
+
+For long-term keeping, a period leaves as one zip: from the upload page ("Yearly archive") or with `export_archive`, which gives a link for the person, valid an hour.
+
+```text
+agentscan-<box>-2026/
+  originals/00412_2026-10-05_exempel-livs.jpg   every file exactly as it was uploaded
+  undated/00431_lapp.jpg                        no date found on any page: here by the day it was uploaded
+  register.csv                                  one row per document: id, fields, comment, marks, SHA-256, where the file lies
+  text/00412.txt                                the text read from each page
+  history.csv                                   who read, corrected, commented and marked, and when
+  SHA256SUMS                                    sha256sum -c SHA256SUMS shows years later that nothing changed
+  README.txt
+```
+
+A year is a calendar year by the date on the document; `date_from` and `date_to` give a broken financial year. Files in the bin are not in the archive. Where accounting records have to be kept, and for how long, is for the business and its accountant to decide: the archive is something complete to put there.
+
 ## Run it
 
 ```bash
@@ -97,6 +116,7 @@ Give the service two cores and 2 GB of memory if it is to read phone photos; it 
 | `restore_document` | Bring a file back from the bin as it was |
 | `reread` | Send one page, or all failed ones, through the reader again |
 | `export_csv` | A link to the whole index as CSV |
+| `export_archive` | A link to a year (or any period) as one zip, for the person to keep |
 
 One document is one page: a photo, or one page of a PDF.
 

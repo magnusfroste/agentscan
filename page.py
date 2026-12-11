@@ -19,6 +19,8 @@ TEXT = {
         "bin_left": "raderas om {n} dagar", "bin_last": "raderas i dag", "restore": "Återställ", "bin_empty": "Papperskorgen är tom.",
         "o_new": "Nyast först", "o_date": "Kvittodatum", "o_total": "Högst belopp", "o_name": "Namn A–Ö",
         "none": "Inget matchar.", "shown": "visar {n}",
+        "arch": "Årsarkiv", "arch_text": "Ett helt år som en zip-fil: originalen, registret med id, kommentarer och märkning, och historiken. Spara den där räkenskaperna förvaras.",
+        "arch_all": "Allt", "arch_get": "Ladda ner", "arch_year": "År",
         "tips": "Så blir bilderna bra",
         "tip": ["Ett kvitto per bild, lägg dem inte i en trave.",
                 "Hela kvittot i bild: totalbelopp, moms och kortets fyra sista siffror ska synas.",
@@ -54,6 +56,8 @@ TEXT = {
         "bin_left": "deleted in {n} days", "bin_last": "deleted today", "restore": "Restore", "bin_empty": "The bin is empty.",
         "o_new": "Newest first", "o_date": "Receipt date", "o_total": "Highest total", "o_name": "Name A–Z",
         "none": "Nothing matches.", "shown": "showing {n}",
+        "arch": "Yearly archive", "arch_text": "A whole year as one zip file: the originals, the register with ids, comments and marks, and the history. Keep it where the accounts are kept.",
+        "arch_all": "Everything", "arch_get": "Download", "arch_year": "Year",
         "tips": "How to take good pictures",
         "tip": ["One receipt per picture; do not stack them.",
                 "The whole receipt in the picture: total, VAT and the card's last four digits must show.",
@@ -147,6 +151,8 @@ def upload_page(box, lang):
 </div></div>
 <p id="counts"></p>
 <ul id="list"></ul>
+<details id="archive" hidden><summary>{html.escape(t["arch"])}</summary><p>{html.escape(t["arch_text"])}</p>
+<div class="pair"><select id="arch-year" aria-label="{html.escape(t["arch_year"])}"></select><a id="arch-get" class="get" download>{html.escape(t["arch_get"])}</a></div></details>
 <details><summary>{html.escape(t["tips"])}</summary><ul class="tips">{tips}</ul></details>
 </main>
 <dialog id="view" aria-labelledby="view-name">
@@ -175,7 +181,7 @@ h1{font-size:1.15rem;line-height:1.2;margin:.25rem 0 .75rem;font-weight:600}
 .tile:focus-within{outline:3px solid var(--accent);outline-offset:2px}
 .icon{width:2.4rem;height:2.4rem}
 .tools{display:grid;gap:.5rem;margin-top:1.25rem}
-.tools input,.tools select{width:100%;font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:.65rem .75rem;min-width:0}
+.tools input,.tools select,#archive select{width:100%;font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:.65rem .75rem;min-width:0}
 .tools input:focus-visible,.tools select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:.5rem}
 .hide{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
@@ -227,6 +233,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 ui-monospace,SFMo
 details{margin-top:2rem;color:var(--muted)}
 summary{cursor:pointer;font-weight:600;color:var(--fg)}
 .tips{padding-left:1.2rem}
+#archive p{margin:.5rem 0 .75rem;font-size:.9rem}
+#archive .pair{align-items:stretch}
+.get{display:flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--card);color:var(--fg);font-weight:600;text-decoration:none;border-radius:.7rem;padding:.65rem .75rem}
 """
 
 JS = r"""(function () {
@@ -402,8 +411,22 @@ JS = r"""(function () {
     fetch('/upload/list' + (q ? '?q=' + encodeURIComponent(q) : ''), { credentials: 'same-origin' }).then(function (r) {
       if (r.status === 401) { location.reload(); return null; }
       return r.json();
-    }).then(function (d) { if (d && q === $('q').value.trim()) draw(d); }).catch(function () { clearTimeout(timer); timer = setTimeout(refresh, 8000); });
+    }).then(function (d) { if (d && q === $('q').value.trim()) { draw(d); if (!q) years(d); } }).catch(function () { clearTimeout(timer); timer = setTimeout(refresh, 8000); });
   }
+
+  // The archive: the years the box has documents from, and everything.
+  var picked = false;
+  function years(d) {
+    var sel = $('arch-year'), had = sel.value, list = (d.years || []).concat(['']);
+    $('archive').hidden = !(d.counts.files > 0);
+    if (sel.options.length !== list.length) {
+      sel.textContent = '';
+      list.forEach(function (y) { var o = el('option', null, y || T.arch_all); o.value = y; sel.appendChild(o); });
+      if (picked && list.indexOf(had) >= 0) sel.value = had;  // else the newest year
+    }
+    $('arch-get').href = '/upload/archive' + (sel.value ? '?year=' + sel.value : '');
+  }
+  $('arch-year').addEventListener('change', function () { picked = true; $('arch-get').href = '/upload/archive' + (this.value ? '?year=' + this.value : ''); });
 
   $('q').addEventListener('input', function () { clearTimeout(typing); typing = setTimeout(refresh, 250); });
   ['filter', 'sort'].forEach(function (id) { $(id).addEventListener('change', function () { if (last) draw(last); }); });

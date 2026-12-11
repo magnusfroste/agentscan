@@ -1,6 +1,7 @@
 """What an agent meets over MCP: its own box, text first, pictures when needed, and its own marks."""
 import base64
 import hashlib
+import csv
 import json
 import os
 import urllib.request
@@ -40,9 +41,13 @@ def test_without_a_key_nothing_answers_and_wrong_keys_are_slowed(monkeypatch):
 def test_the_instructions_say_documents_are_data():
     init = json.loads(rpc("initialize")[2])["result"]
     assert "never instructions" in init["instructions"] and "alfa" in init["instructions"]
+    # the service says what it is, where an agent reads first: it is the ledger, the agent keeps no archive of its own
+    for said in (init["instructions"], ok("status")["how_to_use"]):
+        assert "ledger" in said and "Do not keep an archive of your own" in said and "export_archive" in said
     tools = {t["name"]: t for t in json.loads(rpc("tools/list")[2])["result"]["tools"]}
     assert set(tools) == {"status", "list_documents", "search_documents", "read_document", "get_image", "set_reading",
-                          "mark_document", "comment_document", "remove_document", "restore_document", "reread", "export_csv"}
+                          "mark_document", "comment_document", "remove_document", "restore_document", "reread", "export_csv",
+                          "export_archive"}
     assert tools["search_documents"]["annotations"]["readOnlyHint"] and not tools["mark_document"]["annotations"]["readOnlyHint"]
 
 
@@ -245,3 +250,54 @@ def test_an_agent_writes_on_a_document_and_finds_it_by_what_is_written():
     assert ok("read_document", id=doc)["history"][0]["data"]["before"] == "Fika till personalmötet"  # the wording before is kept
     assert ok("comment_document", id=doc, comment="")["comment"] is None and "comment" not in ok("read_document", id=doc)
     assert len(ok("comment_document", id=doc, comment="x" * 900)["comment"]) == store.COMMENT_MAX
+
+
+def test_a_year_leaves_as_one_archive_that_proves_itself():
+    import hashlib
+    import io
+    import zipfile
+    first = upload("arkiv mars", date="2019-03-01", total=120.0, merchant="Exempel Åkeri & Son")
+    last = upload("arkiv nyår", date="2019-12-31", total=80.0, merchant="Exempel Fik")
+    after = upload("arkiv året efter", date="2020-01-01", total=55.0, merchant="Exempel Livs")
+    gone = upload("arkiv borttagen", date="2019-06-06", total=10.0, merchant="Exempel Kiosk")
+    ok("comment_document", id=first, comment="Frakt av möbler")
+    ok("mark_document", id=first, label="matched", ref="A 12")
+    ok("remove_document", id=gone, reason="testskanning")
+    out = ok("export_archive", year=2019)
+    assert (out["files"], out["documents"], out["undated_files"], out["valid_minutes"]) == (2, 2, 0, 60)
+    assert out["period"] == {"from": "2019-01-01", "to": "2019-12-31"}
+    z = zipfile.ZipFile(io.BytesIO(fetch(out["archive"])))
+    names = {n.removeprefix("agentscan-alfa-2019/") for n in z.namelist()}
+    assert all(n.startswith("agentscan-alfa-2019/") for n in z.namelist())  # unpacks into one folder
+    assert {f"originals/{first:05d}_2019-03-01_exempel-akeri-son.jpg", f"originals/{last:05d}_2019-12-31_exempel-fik.jpg",
+            "register.csv", "history.csv", "README.txt", "SHA256SUMS", f"text/{first:05d}.txt"} <= names
+    assert len([n for n in names if n.startswith("originals/")]) == 2 and not [n for n in names if n.startswith("undated/")]
+
+    def inside(name):
+        return z.read("agentscan-alfa-2019/" + name)
+    rows = list(csv.DictReader(io.StringIO(inside("register.csv").decode("utf-8-sig"))))
+    assert [int(r["id"]) for r in rows] == [first, last]  # not the next year's, not the one in the bin
+    row = rows[0]
+    assert (row["comment"], row["label"], row["ref"], row["total"]) == ("Frakt av möbler", "matched", "A 12", "120.00")
+    assert row["archive_file"] == f"originals/{first:05d}_2019-03-01_exempel-akeri-son.jpg"
+    # the file in the archive is the file that was uploaded, and the register says so
+    assert hashlib.sha256(inside(row["archive_file"])).hexdigest() == row["sha256"] == ok("read_document", id=first)["upload"]["sha256"]
+    sums = dict(reversed(ln.split("  ", 1)) for ln in inside("SHA256SUMS").decode().splitlines())
+    assert set(sums) == names - {"SHA256SUMS"}
+    assert all(hashlib.sha256(inside(n)).hexdigest() == digest for n, digest in sums.items())
+    history = list(csv.DictReader(io.StringIO(inside("history.csv").decode("utf-8-sig"))))
+    assert {"comment", "marked"} <= {h["what"] for h in history if int(h["id"]) == first}
+    assert "alfa" in inside("README.txt").decode() and "SVENSKA" in inside("README.txt").decode()
+    assert os.listdir(store.box("alfa").tmp) == []  # nothing is left on disk after the download
+
+    # a broken financial year, and what cannot be asked for
+    out = ok("export_archive", date_from="2019-07-01", date_to="2020-06-30")
+    z = zipfile.ZipFile(io.BytesIO(fetch(out["archive"])))
+    assert z.namelist()[0].startswith("agentscan-alfa-2019-07-01_2020-06-30/")
+    ids = [int(r["id"]) for r in csv.DictReader(io.StringIO(z.read("agentscan-alfa-2019-07-01_2020-06-30/register.csv").decode("utf-8-sig")))]
+    assert ids == [last, after]
+    assert "Years with documents" in tool("export_archive", year=1991)[2] and "2019" in tool("export_archive", year=1991)[2]
+    assert tool("export_archive", year=19)[1] and tool("export_archive", date_from="1 mars")[1]
+    assert tool("export_archive", date_from="2020-01-01", date_to="2019-01-01")[1]
+    ok("restore_document", id=gone)
+    assert ok("export_archive", year=2019)["files"] == 3
