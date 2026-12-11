@@ -3,6 +3,7 @@
 Nothing here is secret: the page is only reached with a session, and the script and stylesheet
 hold no data. Text that came out of a receipt is put on the page with textContent, never as HTML.
 """
+import hashlib
 import html
 import json
 
@@ -80,7 +81,7 @@ def upload_page(box, lang):
     tips = "".join(f"<li>{html.escape(x)}</li>" for x in t["tip"])
     return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
-<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css"></head>
+<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css?v={VERSION}"></head>
 <body data-lang="{lang}" data-t="{html.escape(json.dumps(t, ensure_ascii=False), quote=True)}">
 <main>
 <h1>{html.escape(title)}</h1>
@@ -100,13 +101,13 @@ def upload_page(box, lang):
 <div class="sheet"><img id="view-img" alt=""><div class="side">
 <p id="view-state"></p><dl id="view-facts"></dl><p class="hint" id="view-hint">{html.escape(t["check"])}</p>
 <details><summary>{html.escape(t["all_text"])}</summary><pre id="view-text"></pre></details>
-</div></div></dialog><script src="/static/app.js"></script></body></html>""".encode()
+</div></div></dialog><script src="/static/app.js?v={VERSION}"></script></body></html>""".encode()
 
 
 def message_page(lang, title, text):
     return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
-<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css"></head>
+<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css?v={VERSION}"></head>
 <body><main><h1>{html.escape(title)}</h1><p class="lead">{html.escape(text)}</p></main></body></html>""".encode()
 
 
@@ -273,3 +274,8 @@ JS = r"""(function () {
   refresh();
 })();
 """.encode()
+
+# The script and the stylesheet are asked for with their fingerprint in the address. A proxy or a
+# phone may keep them for as long as it likes (some keep them for hours whatever we say): a new
+# version has a new address, and the page itself is never kept.
+VERSION = hashlib.sha256(CSS + JS).hexdigest()[:12]
