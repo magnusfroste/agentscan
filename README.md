@@ -48,7 +48,9 @@ On AgentHotel, deploy it as a Git app: this repository, port 8000, health check 
 
 ## The upload page
 
-The link sets a session cookie for 30 days and takes the code out of the address bar. The page has two buttons, *Choose files* and *Photograph a receipt*, and a list of what is in the box with what was read from each page. A hard-to-read receipt says so at once, while the paper is still on the table.
+The link sets a session cookie for 30 days and takes the code out of the address bar. The page has two buttons at the top, a camera and a folder, and under them everything in the box with what was read from each page. A hard-to-read receipt says so at once, while the paper is still on the table.
+
+The list can be searched (file name, merchant, date and the text on the receipt), narrowed to what needs a second look, and sorted by upload, receipt date, total or name.
 
 Tap a row to see the page larger next to everything that was read from it: a visual check, nothing to fill in.
 

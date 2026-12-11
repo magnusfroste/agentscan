@@ -10,8 +10,11 @@ import json
 TEXT = {
     "sv": {
         "title": "Skanna till {box}", "title_main": "Skanna in kvitton",
-        "lead": "Välj foton och PDF:er, eller fota ett kvitto. Filerna sparas precis som de är.",
-        "pick": "Välj filer", "shoot": "Fota ett kvitto",
+        "pick": "Välj filer", "shoot": "Fota",
+        "search": "Sök i skanningarna", "show": "Visa", "sort": "Sortera",
+        "f_all": "Alla", "f_check": "Att kolla", "f_read": "Lästa", "f_other": "Övriga filer",
+        "o_new": "Nyast först", "o_date": "Kvittodatum", "o_total": "Högst belopp", "o_name": "Namn A–Ö",
+        "none": "Inget matchar.", "shown": "visar {n}",
         "tips": "Så blir bilderna bra",
         "tip": ["Ett kvitto per bild, lägg dem inte i en trave.",
                 "Hela kvittot i bild: totalbelopp, moms och kortets fyra sista siffror ska synas.",
@@ -38,8 +41,11 @@ TEXT = {
     },
     "en": {
         "title": "Scan to {box}", "title_main": "Scan receipts",
-        "lead": "Choose photos and PDFs, or take a picture of a receipt. Files are kept exactly as they are.",
-        "pick": "Choose files", "shoot": "Photograph a receipt",
+        "pick": "Choose files", "shoot": "Photograph",
+        "search": "Search the scans", "show": "Show", "sort": "Sort",
+        "f_all": "All", "f_check": "To check", "f_read": "Read", "f_other": "Other files",
+        "o_new": "Newest first", "o_date": "Receipt date", "o_total": "Highest total", "o_name": "Name A–Z",
+        "none": "Nothing matches.", "shown": "showing {n}",
         "tips": "How to take good pictures",
         "tip": ["One receipt per picture; do not stack them.",
                 "The whole receipt in the picture: total, VAT and the card's last four digits must show.",
@@ -75,6 +81,15 @@ def language(header, forced=""):
     return "sv" if (header or "").lower().lstrip().startswith("sv") else "en"
 
 
+ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+CAMERA = ICON + '<path d="M4 8h3l1.6-2.4h6.8L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.2" r="3.6"/></svg>'
+FOLDER = ICON + '<path d="M3 7a1 1 0 0 1 1-1h5l2 2.5h9a1 1 0 0 1 1 1V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>'
+
+
+def options(t, prefix, keys):
+    return "".join(f'<option value="{k}">{html.escape(t[prefix + k])}</option>' for k in keys)
+
+
 def upload_page(box, lang):
     t = TEXT[lang]
     title = t["title_main"] if box == "main" else t["title"].format(box=box)
@@ -85,13 +100,18 @@ def upload_page(box, lang):
 <body data-lang="{lang}" data-t="{html.escape(json.dumps(t, ensure_ascii=False), quote=True)}">
 <main>
 <h1>{html.escape(title)}</h1>
-<p class="lead">{html.escape(t["lead"])}</p>
 <div class="actions">
-<label class="button primary">{html.escape(t["pick"])}<input id="pick" class="hide" type="file" multiple accept="{ACCEPT}"></label>
-<label class="button">{html.escape(t["shoot"])}<input id="shoot" class="hide" type="file" accept="image/*" capture="environment"></label>
+<label class="tile primary">{CAMERA}<span>{html.escape(t["shoot"])}</span><input id="shoot" class="hide" type="file" accept="image/*" capture="environment"></label>
+<label class="tile">{FOLDER}<span>{html.escape(t["pick"])}</span><input id="pick" class="hide" type="file" multiple accept="{ACCEPT}"></label>
 </div>
 <p id="progress" role="status" aria-live="polite"></p>
 <div id="errors" role="alert"></div>
+<div class="tools" id="tools" hidden>
+<input id="q" type="search" placeholder="{html.escape(t["search"])}" aria-label="{html.escape(t["search"])}" autocomplete="off" enterkeyhint="search">
+<div class="pair">
+<select id="filter" aria-label="{html.escape(t["show"])}">{options(t, "f_", ("all", "check", "read", "other"))}</select>
+<select id="sort" aria-label="{html.escape(t["sort"])}">{options(t, "o_", ("new", "date", "total", "name"))}</select>
+</div></div>
 <p id="counts"></p>
 <ul id="list"></ul>
 <details><summary>{html.escape(t["tips"])}</summary><ul class="tips">{tips}</ul></details>
@@ -116,23 +136,29 @@ CSS = b""":root{--bg:#fbfaf7;--fg:#1c1b19;--muted:#6b6862;--line:#e3dfd6;--card:
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:40rem;margin:0 auto;padding:1.25rem 1rem 4rem}
-h1{font-size:1.5rem;line-height:1.2;margin:.5rem 0 .25rem}
+h1{font-size:1.15rem;line-height:1.2;margin:.25rem 0 .75rem;font-weight:600}
 .lead{color:var(--muted);margin:0 0 1.25rem}
-.actions{display:grid;gap:.6rem}
-.button{display:block;text-align:center;padding:.95rem 1rem;border:1px solid var(--line);border-radius:.8rem;background:var(--card);font-weight:600;cursor:pointer}
-.button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
-.button:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+.tile{display:flex;flex-direction:column;align-items:center;gap:.35rem;padding:1.1rem .5rem .9rem;border:1px solid var(--line);border-radius:.9rem;background:var(--card);font-weight:600;cursor:pointer}
+.tile.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+.tile:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.icon{width:2.4rem;height:2.4rem}
+.tools{display:grid;gap:.5rem;margin-top:1.25rem}
+.tools input,.tools select{width:100%;font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:.65rem .75rem;min-width:0}
+.tools input:focus-visible,.tools select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:.5rem}
 .hide{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
 #progress{min-height:1.5rem;margin:1rem 0 0;font-weight:600}
 #errors{margin:.5rem 0 0;color:var(--bad);overflow-wrap:anywhere}
 #errors strong{display:block}
 #errors:empty{display:none}
-#counts{color:var(--muted);margin:.75rem 0;font-variant-numeric:tabular-nums}
+#counts{color:var(--muted);margin:.6rem 0;font-size:.9rem;font-variant-numeric:tabular-nums}
 #list{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}
 #list li{display:grid;grid-template-columns:3.5rem 1fr auto;gap:.75rem;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:.5rem}
 #list img,#list .ph{width:3.5rem;height:3.5rem;object-fit:cover;border-radius:.5rem;background:var(--line)}
 #list .name{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
-#list .what{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#list .what{font-weight:600;overflow-wrap:anywhere}
+#list .facts{font-size:.9rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #list .unreadable .what,#list .duplicate .what{color:var(--warn)}
 #list .failed .what{color:var(--bad)}
 #list button{border:0;background:none;color:var(--muted);font:inherit;font-size:.85rem;padding:.6rem .4rem;cursor:pointer;text-decoration:underline}
@@ -166,7 +192,7 @@ summary{cursor:pointer;font-weight:600;color:var(--fg)}
 JS = r"""(function () {
   var T = JSON.parse(document.body.dataset.t), lang = document.body.dataset.lang;
   var $ = function (id) { return document.getElementById(id); };
-  var queue = [], active = 0, done = 0, total = 0, failed = [], timer = null;
+  var queue = [], active = 0, done = 0, total = 0, failed = [], timer = null, last = null, typing = null;
   var HEAD = { 'X-Scan': '1', 'Content-Type': 'application/octet-stream' };
 
   function fill(s, o) { return s.replace(/\{(\w+)\}/g, function (_, k) { return o[k]; }); }
@@ -193,22 +219,44 @@ JS = r"""(function () {
 
   function money(n, cur) { return n.toLocaleString(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? ' ' + cur : ''); }
   function what(r) {
-    if (r.state === 'read') return [r.date, r.total != null ? money(r.total, r.currency) : T.s_nototal, r.merchant].filter(Boolean).join(' · ');
+    if (r.state === 'read') return r.merchant || facts(r);
     if (r.state === 'failed') return T.s_failed;
     return T['s_' + r.state] || r.state;
   }
+  function facts(r) { return [r.date, r.total != null ? money(r.total, r.currency).replace(/ /g, '\u00a0') : T.s_nototal].filter(Boolean).join(' · '); }
+  function wanted(r) {
+    var f = $('filter').value;
+    if (f === 'check') return r.state === 'unreadable' || r.state === 'failed' || r.state === 'duplicate' || (r.state === 'read' && r.total == null);
+    if (f === 'read') return r.state === 'read';
+    if (f === 'other') return r.state === 'stored';
+    return true;
+  }
+  function order(rows) {
+    var by = $('sort').value;
+    if (by === 'new') return rows;
+    function last2(a, b, cmp) { return a == null ? (b == null ? 0 : 1) : b == null ? -1 : cmp(a, b); }  // empty ones last
+    return rows.slice().sort(function (a, b) {
+      if (by === 'date') return last2(a.date, b.date, function (x, y) { return x < y ? 1 : x > y ? -1 : 0; });
+      if (by === 'total') return last2(a.total, b.total, function (x, y) { return y - x; });
+      return last2(a.merchant, b.merchant, function (x, y) { return x.localeCompare(y, lang); });
+    });
+  }
   function draw(data) {
-    var c = data.counts;
+    last = data;
+    var c = data.counts, rows = order(data.rows.filter(wanted));
+    var narrowed = $('q').value.trim() || $('filter').value !== 'all';
+    $('tools').hidden = !c.files;
     $('counts').textContent = c.files ? [c.files + ' ' + T.files, c.read ? c.read + ' ' + T.read : null,
       c.unreadable ? c.unreadable + ' ' + T.unreadable : null, c.queued ? c.queued + ' ' + T.queued : null,
-      c.stored ? c.stored + ' ' + T.stored : null].filter(Boolean).join(' · ') : '';
+      c.stored ? c.stored + ' ' + T.stored : null, narrowed ? fill(T.shown, { n: rows.length }) : null].filter(Boolean).join(' · ') : '';
     var list = $('list'); list.textContent = '';
-    if (!data.rows.length) list.appendChild(el('li', 'empty', T.empty));
-    data.rows.forEach(function (r) {
+    if (!rows.length) list.appendChild(el('li', 'empty', c.files ? T.none : T.empty));
+    rows.forEach(function (r) {
       var li = el('li', r.state), pic;
       if (r.doc && r.picture) { pic = el('img'); pic.alt = ''; pic.loading = 'lazy'; pic.src = '/upload/thumb/' + r.doc; } else pic = el('div', 'ph');
       var mid = el('div');
       mid.appendChild(el('div', 'what', what(r)));
+      if (r.state === 'read' && r.merchant) mid.appendChild(el('div', 'facts', facts(r)));
       mid.appendChild(el('div', 'name', r.name + (r.pages > 1 ? ' · ' + T.s_page + ' ' + r.page + '/' + r.pages : '')));
       li.appendChild(pic); li.appendChild(mid);
       if (r.doc) {
@@ -262,12 +310,15 @@ JS = r"""(function () {
   $('view').addEventListener('click', function (e) { if (e.target === $('view')) $('view').close(); });
 
   function refresh() {
-    fetch('/upload/list', { credentials: 'same-origin' }).then(function (r) {
+    var q = $('q').value.trim();
+    fetch('/upload/list' + (q ? '?q=' + encodeURIComponent(q) : ''), { credentials: 'same-origin' }).then(function (r) {
       if (r.status === 401) { location.reload(); return null; }
       return r.json();
-    }).then(function (d) { if (d) draw(d); }).catch(function () { clearTimeout(timer); timer = setTimeout(refresh, 8000); });
+    }).then(function (d) { if (d && q === $('q').value.trim()) draw(d); }).catch(function () { clearTimeout(timer); timer = setTimeout(refresh, 8000); });
   }
 
+  $('q').addEventListener('input', function () { clearTimeout(typing); typing = setTimeout(refresh, 250); });
+  ['filter', 'sort'].forEach(function (id) { $(id).addEventListener('change', function () { if (last) draw(last); }); });
   ['pick', 'shoot'].forEach(function (id) {
     $(id).addEventListener('change', function (e) { add(e.target.files); e.target.value = ''; });
   });

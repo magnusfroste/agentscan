@@ -181,3 +181,24 @@ def test_a_new_version_of_the_page_never_meets_an_old_script():
     assert "immutable" in http("GET", f"/static/app.js?v={page.VERSION}", key=None)[1]["Cache-Control"]
     assert http("GET", "/static/app.js", key=None)[1]["Cache-Control"] == "no-cache"  # an address without the fingerprint is not kept
     assert http("GET", "/upload", key=None, headers=session())[1]["Cache-Control"] == "no-store"
+
+
+def test_the_list_can_be_searched_by_what_is_written_on_the_receipt():
+    import urllib.parse
+    cookie = session()
+    FAKE.answer = {"text": "EXEMPEL SKOR\nLöparskor Älgen 42\nTOTALT 899,00", "date": "2026-08-03", "total": 899.0,
+                   "merchant": "Exempel Skor", "legible": True}
+    out = json.loads(person_upload("IMG_7001.JPG", jpeg("skor"), cookie=cookie)[2])
+    settle()
+
+    def found(q):
+        rows = json.loads(http("GET", "/upload/list?q=" + urllib.parse.quote(q), key=None, headers=cookie)[2])["rows"]
+        return [r["upload"] for r in rows]
+
+    assert found("älgen") == [out["upload"]]          # a word on the receipt, any case, with ä
+    assert found("exempel skor") == [out["upload"]]   # the merchant
+    assert found("IMG_7001") == [out["upload"]]       # the file name
+    assert found("2026-08") == [out["upload"]]        # the receipt's month
+    assert found("finns inte") == [] and found("100%") == []
+    body = http("GET", "/upload", key=None, headers=cookie)[2].decode()
+    assert 'id="q"' in body and 'id="filter"' in body and 'id="sort"' in body and "<svg" in body
