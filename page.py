@@ -3,13 +3,15 @@
 Nothing here is secret: the page is only reached with a session, and the script and stylesheet
 hold no data. Text that came out of a receipt is put on the page with textContent, never as HTML.
 """
+import functools
 import hashlib
 import html
+import io
 import json
 
 TEXT = {
     "sv": {
-        "title": "Skanna till {box}", "title_main": "Skanna in kvitton",
+        "title": "Skanna till {box}", "title_main": "Skanna in kvitton", "app": "Skanna",
         "pick": "Välj filer", "shoot": "Fota",
         "search": "Sök i skanningarna", "show": "Visa", "sort": "Sortera",
         "f_all": "Alla", "f_check": "Att kolla", "f_read": "Lästa", "f_other": "Övriga filer",
@@ -40,7 +42,7 @@ TEXT = {
         "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
     },
     "en": {
-        "title": "Scan to {box}", "title_main": "Scan receipts",
+        "title": "Scan to {box}", "title_main": "Scan receipts", "app": "Scan",
         "pick": "Choose files", "shoot": "Photograph",
         "search": "Search the scans", "show": "Show", "sort": "Sort",
         "f_all": "All", "f_check": "To check", "f_read": "Read", "f_other": "Other files",
@@ -90,13 +92,36 @@ def options(t, prefix, keys):
     return "".join(f'<option value="{k}">{html.escape(t[prefix + k])}</option>' for k in keys)
 
 
-def upload_page(box, lang):
+def title_of(box, lang):
     t = TEXT[lang]
-    title = t["title_main"] if box == "main" else t["title"].format(box=box)
-    tips = "".join(f"<li>{html.escape(x)}</li>" for x in t["tip"])
+    return t["title_main"] if box == "main" else t["title"].format(box=box)
+
+
+def head(lang, title, more=""):
+    """What every page starts with, the picture a phone puts on its home screen included."""
     return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
-<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css?v={VERSION}"></head>
+<meta name="theme-color" content="{PAPER}" media="(prefers-color-scheme: light)"><meta name="theme-color" content="{NIGHT}" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="{html.escape(TEXT[lang]["app"])}">
+<link rel="apple-touch-icon" href="/static/icon-180.png?v={VERSION}"><link rel="icon" type="image/png" href="/static/icon-192.png?v={VERSION}">{more}
+<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css?v={VERSION}"></head>"""
+
+
+def manifest(box, lang, start):
+    """The home-screen app. It starts at the person's own link: an app on the home screen has its own
+    cookies, so the session of the browser it was added from is not there when it opens."""
+    return json.dumps({
+        "name": title_of(box, lang), "short_name": TEXT[lang]["app"], "lang": lang, "start_url": start, "scope": "/",
+        "display": "standalone", "background_color": PAPER, "theme_color": PAPER,
+        "icons": [{"src": f"/static/icon-{n}.png?v={VERSION}", "sizes": f"{n}x{n}", "type": "image/png", "purpose": "any maskable"}
+                  for n in (192, 512)]}, ensure_ascii=False).encode()
+
+
+def upload_page(box, lang):
+    t = TEXT[lang]
+    title = title_of(box, lang)
+    tips = "".join(f"<li>{html.escape(x)}</li>" for x in t["tip"])
+    return f"""{head(lang, title, '<link rel="manifest" href="/upload/app.webmanifest" crossorigin="use-credentials">')}
 <body data-lang="{lang}" data-t="{html.escape(json.dumps(t, ensure_ascii=False), quote=True)}">
 <main>
 <h1>{html.escape(title)}</h1>
@@ -125,9 +150,7 @@ def upload_page(box, lang):
 
 
 def message_page(lang, title, text):
-    return f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
-<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/app.css?v={VERSION}"></head>
+    return f"""{head(lang, title)}
 <body><main><h1>{html.escape(title)}</h1><p class="lead">{html.escape(text)}</p></main></body></html>""".encode()
 
 
@@ -329,4 +352,31 @@ JS = r"""(function () {
 # The script and the stylesheet are asked for with their fingerprint in the address. A proxy or a
 # phone may keep them for as long as it likes (some keep them for hours whatever we say): a new
 # version has a new address, and the page itself is never kept.
-VERSION = hashlib.sha256(CSS + JS).hexdigest()[:12]
+PAPER, NIGHT, TEAL = "#fbfaf7", "#141413", "#0f766e"
+ICON_SIZES = (180, 192, 512)
+
+
+@functools.lru_cache(maxsize=None)
+def icon(size):
+    """The home-screen picture: the camera of the page, white on the page's green. Drawn here, so the
+    repository holds no binary. Square and without transparency, as phones want it; they round it."""
+    from PIL import Image, ImageDraw
+    n = size * 4  # drawn large and scaled down for smooth edges
+    im = Image.new("RGB", (n, n), TEAL)
+    d = ImageDraw.Draw(im)
+    u = n * 0.56 / 20  # the camera is 20 units wide and sits inside the middle that a round mask keeps
+
+    def at(x, y):
+        return (n / 2 + (x - 12) * u, n / 2 + (y - 12.25) * u)
+
+    d.rounded_rectangle([at(2, 7.5), at(22, 20)], radius=2.4 * u, fill="white")
+    d.polygon([at(6.6, 8), at(8.9, 4.5), at(15.1, 4.5), at(17.4, 8)], fill="white")
+    for r, colour in ((4.3, TEAL), (2.6, "white")):
+        cx, cy = at(12, 13.6)
+        d.ellipse([cx - r * u, cy - r * u, cx + r * u, cy + r * u], fill=colour)
+    out = io.BytesIO()
+    im.resize((size, size), Image.LANCZOS).save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+VERSION = hashlib.sha256(CSS + JS + icon(180)).hexdigest()[:12]

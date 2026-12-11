@@ -54,6 +54,8 @@ The list can be searched (file name, merchant, date and the text on the receipt)
 
 Tap a row to see the page larger next to everything that was read from it: a visual check, nothing to fill in.
 
+The page can be put on a phone's home screen, where it gets its own picture and opens like an app. An app on the home screen has its own cookies, so it starts at the person's link: the app manifest, which only someone already inside can fetch, says what that link is. The page itself never does.
+
 It takes JPEG, PNG, HEIC, WEBP, TIFF and PDF, and bank exports (csv, xlsx, txt, sie), which are kept for the agent and not read. What a file is, is decided by its first bytes, not its name. Swedish or English, after the browser.
 
 An agent can upload too, with its key:

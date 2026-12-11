@@ -36,7 +36,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.4.0"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.5.0"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -453,7 +453,7 @@ def handle(msg):
 
 SECURITY = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY"}
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; "
        "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
 
 
@@ -504,6 +504,9 @@ class Handler(BaseHTTPRequestHandler):
             keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "no-cache"
             body, kind = (page.JS, "text/javascript") if path.endswith(".js") else (page.CSS, "text/css")
             return self.send(200, body, kind + "; charset=utf-8", {"Cache-Control": keep})
+        if path.startswith("/static/icon-") and path[13:-4].isdigit() and path.endswith(".png") and int(path[13:-4]) in page.ICON_SIZES:
+            keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "public, max-age=3600"
+            return self.send(200, page.icon(int(path[13:-4])), "image/png", {"Cache-Control": keep})
         if path.startswith("/health/"):  # the operator's view: every box and its upload link
             if not (OPERATOR and hmac.compare_digest(path[8:].encode(), OPERATOR.encode())):
                 return self.send(429 if refused(self, "operator token on /health") else 404, b'{"error":"not found"}')
@@ -528,6 +531,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.say(401, error="no session")
             if path == "/upload":
                 return self.html(200, page.upload_page(b.slug, self.lang()))
+            if path == "/upload/app.webmanifest":  # the home-screen app starts at the person's own link
+                return self.send(200, page.manifest(b.slug, self.lang(), f"/u/{upload_code(b.slug)}"), "application/manifest+json")
             if path == "/upload/list":
                 q = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("q") or [""])[0].strip()[:100]
                 return self.send(200, json.dumps(self.listing(b, q), ensure_ascii=False).encode())
