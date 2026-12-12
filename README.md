@@ -63,7 +63,7 @@ mcp_servers:
 
 `curl -H "Authorization: Bearer $OPERATOR_TOKEN" https://<domain>/health/boxes` lists every box with its counts and its **upload link**. Send that link to the person who scans; it is all they need. The token goes in the header, never in an address: a proxy's log and a browser's history keep addresses.
 
-On AgentHotel, deploy it as a Git app: this repository, port 8000, health check `/health`, the variables from `env.example`, two cores and 2 GB of memory.
+On AgentHotel, pick **Scan** in the template library: it generates the agent key, the operator token and the link secret, and sets the address, two cores and 2 GB of memory. Without the template, deploy it as a Git app: this repository, port 8000, health check `/health`, the variables from `env.example`.
 
 ## The upload page
 
