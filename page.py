@@ -35,7 +35,7 @@ TEXT = {
         "files": "filer", "read": "lästa", "unreadable": "svårlästa", "queued": "väntar", "stored": "sparade",
         "s_queued": "Läser…", "s_unreadable": "Svårläst – fota om kvittot", "s_failed": "Kunde inte läsas",
         "s_stored": "Sparad", "s_duplicate": "Samma fil finns redan", "s_page": "sida", "s_nototal": "inget belopp hittat",
-        "home": "Hit skannar man kvitton och fakturor. Öppna den personliga länk du har fått.",
+        "home": "Öppna den personliga länk du har fått, eller klistra in den här.",
         "close": "Stäng", "all_text": "All text på sidan", "read_by": "Läst av", "check": "Stämmer det inte? Rätta inget här: den som stämmer av ser bilden och rättar.",
         "f_date": "Datum", "f_total": "Belopp", "f_vat": "Varav moms", "f_merchant": "Motpart", "f_org_number": "Org.nr",
         "f_card_last4": "Kort", "f_payment_method": "Betalsätt", "f_kind": "Typ", "f_invoice_number": "Nummer",
@@ -46,6 +46,15 @@ TEXT = {
         "c_hint": "Till exempel vad köpet gällde", "c_by": "skrivet av {by}",
         "remove": "Ta bort", "confirm": "Ta bort filen? Den raderas.", "empty": "Inget uppladdat ännu.",
         "expired": "Öppna din personliga länk igen", "expired_text": "Sidan nås bara med länken du fått. Öppna den en gång till.",
+        "pitch": "Kvitton och fakturor in från mobilen, lästa och sökbara för din agent.",
+        "points": ["Den som skannar öppnar en personlig länk och fotar eller laddar upp, många åt gången.",
+                   "Agenten läser högen över MCP: datum, belopp, moms per sats, säljare och kortsiffror, och matchar mot banken.",
+                   "Öppen källkod och på din egen server. Kvittona läses av inbyggd OCR eller den modell du väljer."],
+        "source": "Källkoden på GitHub", "part_of": "Del av AgentHotel", "door": "Har du en länk?",
+        "open_label": "Länk, länkkod eller OPERATOR_TOKEN", "open": "Öppna",
+        "open_hint": "OPERATOR_TOKEN står under Credentials för den här gästen i AgentHotel. Den öppnar alla lådor här; ge bara länken till den som skannar.",
+        "wrong": "Det gick inte att öppna", "wrong_text": "Koden är fel. Kontrollera att hela koden kom med.",
+        "boxes": "Lådor", "boxes_text": "Öppna en låda, eller kopiera dess länk till den som ska skanna in i den.",
     },
     "en": {
         "title": "Scan to {box}", "title_main": "Scan receipts", "app": "Scan",
@@ -72,7 +81,7 @@ TEXT = {
         "files": "files", "read": "read", "unreadable": "hard to read", "queued": "waiting", "stored": "stored",
         "s_queued": "Reading…", "s_unreadable": "Hard to read – photograph it again", "s_failed": "Could not be read",
         "s_stored": "Stored", "s_duplicate": "The same file is already here", "s_page": "page", "s_nototal": "no total found",
-        "home": "This is where receipts and invoices are scanned in. Open the personal link you were given.",
+        "home": "Open the personal link you were given, or paste it here.",
         "close": "Close", "all_text": "All text on the page", "read_by": "Read by", "check": "Not right? Nothing to fix here: whoever reconciles sees the picture and corrects it.",
         "f_date": "Date", "f_total": "Total", "f_vat": "Of which VAT", "f_merchant": "Merchant", "f_org_number": "Org. number",
         "f_card_last4": "Card", "f_payment_method": "Paid by", "f_kind": "Kind", "f_invoice_number": "Number",
@@ -83,6 +92,15 @@ TEXT = {
         "c_hint": "For example what the purchase was for", "c_by": "written by {by}",
         "remove": "Remove", "confirm": "Remove the file? It is deleted.", "empty": "Nothing uploaded yet.",
         "expired": "Open your personal link again", "expired_text": "This page is only reached with the link you were given. Open it once more.",
+        "pitch": "Receipts and invoices in from a phone, read and searchable for your agent.",
+        "points": ["The person who scans opens a personal link and takes pictures or uploads, many at a time.",
+                   "The agent reads the pile over MCP: date, total, VAT per rate, merchant and card digits, and matches it against the bank.",
+                   "Open source and on your own server. Receipts are read by built-in OCR or the model you choose."],
+        "source": "Source on GitHub", "part_of": "Part of AgentHotel", "door": "Have a link?",
+        "open_label": "Link, link code or OPERATOR_TOKEN", "open": "Open",
+        "open_hint": "OPERATOR_TOKEN is under Credentials for this guest in AgentHotel. It opens every box here; give the person who scans only their link.",
+        "wrong": "That did not open anything", "wrong_text": "The code is wrong. Check that the whole code came along.",
+        "boxes": "Boxes", "boxes_text": "Open a box, or copy its link to the person who scans into it.",
     },
 }
 
@@ -163,6 +181,35 @@ def upload_page(box, lang):
 </div></div></dialog><script src="/static/app.js?v={VERSION}"></script></body></html>""".encode()
 
 
+REPO = "https://github.com/magnusfroste/agentscan"
+
+
+def home_page(lang, wrong=False):
+    """The front door: a link, a link code or the operator's token. A plain form, no script."""
+    t = TEXT[lang]
+    points = "".join(f"<li>{html.escape(p)}</li>" for p in t["points"])
+    landing = (f'<h1 class="name">AgentScan</h1><p class="pitch">{html.escape(t["pitch"])}</p><ul class="points">{points}</ul>'
+               f'<p class="links"><a href="{REPO}" rel="noopener">{html.escape(t["source"])} →</a>'
+               f' · <a href="https://www.agenthotel.org" rel="noopener">{html.escape(t["part_of"])}</a></p>')
+    door = (f'<h2>{html.escape(t["wrong"])}</h2><p class="lead bad">{html.escape(t["wrong_text"])}</p>' if wrong
+            else f'<h2>{html.escape(t["door"])}</h2><p class="lead">{html.escape(t["home"])}</p>')
+    return f"""{head(lang, "AgentScan")}
+<body><main>{landing}<section class="doorway">{door}<form class="door" method="post" action="/open">
+<label>{html.escape(t["open_label"])}<input type="password" name="code" autocomplete="off" required autofocus></label>
+<button class="go" type="submit">{html.escape(t["open"])}</button></form>
+<p class="small">{html.escape(t["open_hint"])}</p></section></main></body></html>""".encode()
+
+
+def boxes_page(lang, boxes):
+    """For the operator: every box with the link for the person who scans into it."""
+    t = TEXT[lang]
+    rows = "".join(f'<li><a class="go" href="{html.escape(b["upload_link"])}">{html.escape(b["box"])}</a>'
+                   f'<code>{html.escape(b["upload_link"])}</code></li>' for b in boxes)
+    return f"""{head(lang, t["boxes"])}
+<body><main><h1>{html.escape(t["boxes"])}</h1><p class="lead">{html.escape(t["boxes_text"])}</p>
+<ul class="boxes">{rows}</ul></main></body></html>""".encode()
+
+
 def message_page(lang, title, text):
     return f"""{head(lang, title)}
 <body><main><h1>{html.escape(title)}</h1><p class="lead">{html.escape(text)}</p></main></body></html>""".encode()
@@ -175,6 +222,23 @@ body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,-appl
 main{max-width:40rem;margin:0 auto;padding:1.25rem 1rem 4rem}
 h1{font-size:1.15rem;line-height:1.2;margin:.25rem 0 .75rem;font-weight:600}
 .lead{color:var(--muted);margin:0 0 1.25rem}
+.lead.bad{color:var(--bad)}
+.name{font-size:1.6rem;margin-top:2.5rem}
+.pitch{font-size:1.15rem;margin:0 0 1rem}
+.points{margin:0 0 1rem;padding-left:1.2rem;color:var(--muted)}
+.points li{margin:.3rem 0}
+.links{margin:0 0 2rem}
+.links a{color:var(--accent);font-weight:600}
+.doorway{border-top:1px solid var(--line);padding-top:1.25rem}
+h2{font-size:1rem;margin:0 0 .4rem}
+.door{display:grid;gap:.6rem;margin:0 0 1rem}
+.door label{display:grid;gap:.3rem;font-size:.9rem;color:var(--muted)}
+.door input{width:100%;font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:.7rem;padding:.65rem .75rem}
+.go{display:inline-block;text-align:center;font:inherit;font-weight:600;background:var(--accent);color:var(--accent-fg);border:1px solid var(--accent);border-radius:.7rem;padding:.65rem 1rem;cursor:pointer;text-decoration:none}
+.small{font-size:.8rem;color:var(--muted)}
+.boxes{list-style:none;padding:0;margin:0;display:grid;gap:.9rem}
+.boxes li{display:grid;gap:.3rem;justify-items:start}
+.boxes code{font-size:.72rem;color:var(--muted);word-break:break-all}
 .actions{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
 .tile{display:flex;flex-direction:column;align-items:center;gap:.35rem;padding:1.1rem .5rem .9rem;border:1px solid var(--line);border-radius:.9rem;background:var(--card);font-weight:600;cursor:pointer}
 .tile.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}

@@ -38,7 +38,7 @@ import page
 import reader
 import store
 
-SERVER_NAME, SERVER_VERSION = "agentscan", "0.9.1"
+SERVER_NAME, SERVER_VERSION = "agentscan", "0.9.2"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 SECRET = (os.environ.get("LINK_SECRET") or secrets.token_hex(32)).encode()
 OPERATOR = os.environ.get("OPERATOR_TOKEN", "")
@@ -584,7 +584,7 @@ SECURITY = {"X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer
             "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
             **({"Strict-Transport-Security": "max-age=31536000"} if PUBLIC_URL.startswith("https://") else {})}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; "
-       "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 
 def in_clear(handler):
@@ -680,6 +680,34 @@ class Handler(BaseHTTPRequestHandler):
     def lang(self):
         return page.language(self.headers.get("Accept-Language"), PAGE_LANG)
 
+    def open_box(self, b):
+        """The person's session for box b, then the upload page."""
+        cookie = (f"scan={sign('s', b.slug, upload_code(b.slug)[:12], seconds=SESSION_DAYS * 86400)}; Path=/upload; "
+                  f"Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax" + ("; Secure" if PUBLIC_URL.startswith("https") else ""))
+        log(f"{b.slug}: upload page opened from {client_ip(self)}")
+        return self.send(303, b"", extra={"Location": "/upload", "Set-Cookie": cookie})
+
+    def front_door(self, size):
+        """POST /open from the front page: a link, its code, or OPERATOR_TOKEN (one box opens, several are listed)."""
+        if size > 4096:
+            return self.say(413, error="too long")
+        form = urllib.parse.parse_qs(self.rfile.read(size).decode("utf-8", "replace"))
+        code = (form.get("code") or [""])[0].strip()
+        code = code.rsplit("/u/", 1)[-1].split("?")[0].strip("/ ") if "/u/" in code else code
+        if code:
+            b = box_of_code(code)
+            if b:
+                return self.open_box(b)
+            if OPERATOR and hmac.compare_digest(code.encode(), OPERATOR.encode()):
+                boxes = overview()["boxes"]
+                log(f"operator opened the box list from {client_ip(self)}")
+                if len(boxes) == 1:
+                    return self.open_box(store.BOXES[boxes[0]["box"]])
+                return self.html(200, page.boxes_page(self.lang(), boxes))
+        if refused(self, "front door code"):
+            return self.send(429, b'{"error":"too many tries"}', extra={"Retry-After": "60"})
+        return self.html(401, page.home_page(self.lang(), wrong=True))
+
     def html(self, code, body, extra=None):
         return self.send(code, body, "text/html; charset=utf-8", {"Content-Security-Policy": CSP, **(extra or {})})
 
@@ -690,9 +718,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             return self.send(200, b'{"ok":true}')
-        if path == "/":  # someone typed the address: say where the door is, not what is behind it
-            t = page.TEXT[self.lang()]
-            return self.html(200, page.message_page(self.lang(), "AgentScan", t["home"]))
+        if path == "/":  # someone typed the address, or opened the guest from AgentHotel: the front door
+            return self.html(200, page.home_page(self.lang()))
         if path in ("/static/app.js", "/static/app.css"):  # the page asks with ?v=<fingerprint>: safe to keep for good
             keep = "public, max-age=31536000, immutable" if f"v={page.VERSION}" in self.path else "no-cache"
             body, kind = (page.JS, "text/javascript") if path.endswith(".js") else (page.CSS, "text/css")
@@ -715,10 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(429, b'{"error":"too many tries"}', extra={"Retry-After": "60"})
                 return self.html(404, page.message_page(self.lang(), page.TEXT[self.lang()]["expired"],
                                                         page.TEXT[self.lang()]["expired_text"]))
-            cookie = (f"scan={sign('s', b.slug, upload_code(b.slug)[:12], seconds=SESSION_DAYS * 86400)}; Path=/upload; "
-                      f"Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax" + ("; Secure" if PUBLIC_URL.startswith("https") else ""))
-            log(f"{b.slug}: upload page opened from {client_ip(self)}")
-            return self.send(303, b"", extra={"Location": "/upload", "Set-Cookie": cookie})
+            return self.open_box(b)
         if path == "/upload" or path.startswith("/upload/"):
             b = session_box(self)
             if not b:
@@ -866,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
             size = -1
         if size < 0:
             return self.say(411, error="Content-Length is required.")
+        if path == "/open":
+            return self.front_door(size)
         if path in ("/upload/file", "/upload/remove", "/upload/restore", "/upload/comment"):  # a person, from the upload page
             b = session_box(self)
             if not b:

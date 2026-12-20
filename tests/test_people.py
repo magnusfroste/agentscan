@@ -325,3 +325,23 @@ def test_a_person_downloads_the_archive_from_the_page_and_undated_files_come_alo
     assert len(zipfile.ZipFile(io.BytesIO(body)).namelist()) > len(names)
     assert http("GET", "/upload/archive", key=None, headers=session("beta"))[0] in (200, 404)  # another box gets its own, never this one
     assert os.listdir(store.box("alfa").tmp) == []
+
+
+def test_the_front_page_says_what_this_is_and_opens_a_box_from_a_link_a_code_or_the_operator_token():
+    status, headers, body = http("GET", "/", key=None)
+    page_ = body.decode()
+    assert status == 200 and "github.com/magnusfroste/agentscan" in page_ and 'action="/open"' in page_
+    assert "form-action 'self'" in headers["Content-Security-Policy"]
+
+    def door(code):
+        return http("POST", "/open", raw=f"code={code}".encode(), key=None,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    code = server.upload_code("beta")
+    for given in (code, f"https://scan.example.org/u/{code}"):
+        status, headers, _ = door(given)
+        assert status == 303 and headers["Location"] == "/upload" and "scan=" in headers["Set-Cookie"]
+    status, _, body = door(OPERATOR)  # two boxes here: the operator gets both links
+    assert status == 200 and f"/u/{server.upload_code('alfa')}" in body.decode() and f"/u/{code}" in body.decode()
+    status, headers, body = door("not-a-code")
+    assert status == 401 and "Set-Cookie" not in headers and "/u/" not in body.decode()
