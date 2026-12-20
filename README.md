@@ -61,7 +61,7 @@ mcp_servers:
       Authorization: Bearer <key>
 ```
 
-`curl -H "Authorization: Bearer $OPERATOR_TOKEN" https://<domain>/health/boxes` lists every box with its counts and its **upload link**. Send that link to the person who scans; it is all they need. The token goes in the header, never in an address: a proxy's log and a browser's history keep addresses.
+Open `https://<domain>/` and paste `OPERATOR_TOKEN` in the field: with one box it opens, with several it lists every box with its **upload link**. `curl -H "Authorization: Bearer $OPERATOR_TOKEN" https://<domain>/health/boxes` gives the same as JSON, with counts. Send that link to the person who scans; it is all they need. The token goes in the header, never in an address: a proxy's log and a browser's history keep addresses.
 
 On AgentHotel, pick **Scan** in the template library: it generates the agent key, the operator token and the link secret, and sets the address, two cores and 2 GB of memory. Without the template, deploy it as a Git app: this repository, port 8000, health check `/health`, the variables from `env.example`.
 
